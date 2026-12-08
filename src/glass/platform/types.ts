@@ -52,7 +52,7 @@ export type PaletteSpec = {
   labels: Record<LabelLevel, PerScheme<number>>;
   systemColors: Record<SystemColor, PerScheme<readonly [number, number, number]>>;
   colourVibrancy: {diagonal: number; shift: PerScheme<number>};
-  vibrancy: {'menu-highlight': PerScheme<Matrix>; 'tab-label': PerScheme<Matrix>; 'alert-preferred': PerScheme<Matrix>; 'notification-date': Matrix; 'popover-shadow': Matrix};
+  vibrancy: {'menu-highlight': PerScheme<Matrix>; 'tab-label': PerScheme<Matrix>; 'alert-preferred': PerScheme<Matrix>; 'notification-date': Matrix; 'popover-shadow': Matrix; 'sheet-shadow': Matrix};
   menu: {label: PerScheme<string>; header: PerScheme<string>; separator: PerScheme<string>; indicator: PerScheme<string>};
   tint: PerScheme<{saturation: number; lightness: number; black: number; white: number}> & {grey: {black: number; white: number}; luma: readonly [number, number, number]};
   disabled: {tint: readonly [number, number, number]; alpha: PerScheme<number>; labelOpacity: number; barAlpha: PerScheme<number>};
@@ -94,7 +94,7 @@ export type PocketSpec = {
   latch: {light: {off: number; on: number}; dark: {off: number; on: number}};
   alphas: {light: {replay: PocketAlphas; plain: PocketAlphas}; dark: {replay: PocketAlphas; plain: PocketAlphas; plainUnderLightGlass: PocketAlphas}; hard: number};
   luminance: {lightFloor: number; darkCeiling: number};
-  springs: {alpha: number; visibility: number};
+  springs: {alpha: number; visibility: number; floatingDelay: number};
   interval: number;
 };
 

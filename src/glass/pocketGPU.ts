@@ -235,6 +235,7 @@ export async function createPocketGPU(device: GPUDevice) {
     },
     release,
     ids: () => [...slots.keys()],
+    inFlight: () => [...slots.values()].filter((s) => s.mapping).length,
   };
 }
 export type PocketGPU = Awaited<ReturnType<typeof createPocketGPU>>;

@@ -1,6 +1,6 @@
 import {isValidElement, useLayoutEffect, useRef, useState, type ReactNode} from 'react';
 import {Button as BaseButton} from '@base-ui/react/button';
-import {Glass, NamedIcon, useIcon, Vibrant, type GlassProps} from './react';
+import {Glass, NamedIcon, useGlassDpr, useIcon, Vibrant, type GlassProps} from './react';
 import {localPoint, usePressHighlight, type PressHighlight} from './highlight';
 import type {SystemColor, Tone} from './palette';
 
@@ -37,7 +37,7 @@ const labelOf = (el: HTMLElement) => [...el.children].filter((c): c is HTMLEleme
 
 /** A glass button: a title and/or an icon on interactive glass, sized by `size`. Focusable; Enter and Space press it; `onClick` fires on a release over it. */
 export function Button({variant = 'glass', size = 'regular', border = 'automatic', tint, icon, style, children, ...rest}: ButtonProps) {
-  const spec = SPEC[size], dpr = typeof devicePixelRatio === 'number' ? devicePixelRatio : 3;
+  const spec = SPEC[size], dpr = useGlassDpr();
   const line = lineHeight(spec.font, dpr);
   const shape: Pick<GlassProps, 'radius' | 'corner'> = border === 'circle' ? {radius: 'circle'} : border === 'roundedRectangle' ? {radius: 'rounded'}
     : typeof border === 'number' ? {radius: border} : {radius: 'capsule'};

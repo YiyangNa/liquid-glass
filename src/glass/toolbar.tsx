@@ -1,7 +1,7 @@
 import {Toolbar as BaseToolbar} from '@base-ui/react/toolbar';
 import {Button as BaseButton} from '@base-ui/react/button';
 import {Children, cloneElement, createContext, Fragment, isValidElement, useContext, useLayoutEffect, useReducer, useRef, useState, type CSSProperties, type ReactElement, type ReactNode} from 'react';
-import {Glass, GlassContainer, NamedIcon, useGlassInvalidate, useLayoutChanged, useIcon, useIconScale, Vibrant, type GlassProps} from './react';
+import {Glass, GlassContainer, GlassLayer, NamedIcon, useGlassDpr, useGlassIdiom, useGlassScheme, useGlassInvalidate, useLayoutChanged, useIcon, useIconScale, useTouchAction, Vibrant, type GlassProps, type Idiom} from './react';
 import type {GlassMotion} from './renderer';
 import {hostsOf, Morph, TOOLBAR_MORPH, type Entry, type MorphHost, type MorphSettings, type Place} from './morph';
 import {localPoint, usePressHighlight, type PressHighlight} from './highlight';
@@ -13,7 +13,9 @@ const FONT = 17;
 interface Metrics { height: number; cell: number; gap: number; pad: number; loneText: number; loneSymbol: number; minHost: number }
 const BOTTOM: Metrics = {height: 48, cell: 5, gap: 4, pad: 8, loneText: 11, loneSymbol: 38, minHost: 38};
 const TOP: Metrics = {height: 44, cell: 4, gap: 8, pad: 7, loneText: 12, loneSymbol: 36, minHost: 36};
-const MetricsCtx = createContext(BOTTOM);
+const PLAIN: Metrics = {height: 44, cell: 0, gap: 6, pad: 14.5, loneText: 14.5, loneSymbol: 47, minHost: 36};
+const PAD_BOTTOM: Metrics = {...TOP}, PAD_BAR = {left: 10, right: 10, bottom: 25, height: TOP.height};
+const MetricsCtx = createContext(BOTTOM), Plain = createContext(false);
 function flatChildren(children: ReactNode, prefix = ''): ReactNode[] {
   return Children.toArray(children).flatMap((c) => {
     if (!isValidElement(c)) return [c];
@@ -94,7 +96,8 @@ const Leaving = createContext<(() => void) | null>(null);
 /** A bottom bar, fixed to the bottom of the nearest positioned ancestor (the screen). Its items sit on glass platters that morph when its children change. */
 export function Toolbar({children, style, settings = TOOLBAR_MORPH}: {children?: ReactNode; style?: CSSProperties; settings?: MorphSettings}) {
   const bar = useRef<HTMLDivElement>(null), changed = useLayoutChanged(), invalidate = useGlassInvalidate(), [, bump] = useReducer((n: number) => n + 1, 0);
-  const [lift, setLift] = useState<CSSProperties | null>(null);
+  const [lift, setLift] = useState<CSSProperties | null>(null), pad = useGlassIdiom() === 'pad';
+  const lead = frameLead(useContext(BarFrame)), box = pad ? PAD_BAR : {left: BAR.inset, right: BAR.inset, bottom: BAR.inset, height: BAR.height};
   const [ctx] = useState<BarContext>(() => {
     const c = {realign: () => {}, live: {current: false}, next: null, setLift} as BarContext;
     c.morph = new Morph(barHost(() => bar.current, c, invalidate), settings);
@@ -133,25 +136,40 @@ export function Toolbar({children, style, settings = TOOLBAR_MORPH}: {children?:
     for (const c of el.children) ro.observe(c);
     return () => ro.disconnect();
   });
+  const width = useRef<number | null>(null);
   useLayoutEffect(() => {
     if (!bar.current) return;
     ctx.morph.settings = ctx.next ?? settings; ctx.next = null;
+    const w = bar.current.offsetWidth, resized = width.current !== null && w !== width.current, animation = ctx.morph.animation;
+    width.current = w;
+    if (resized) ctx.morph.animation = null;
     ctx.morph.change();
+    ctx.morph.animation = animation;
   });
   return (
-    <GlassContainer spacing={BAR.smoothness} animation={null}>
+    <MetricsCtx.Provider value={pad ? PAD_BOTTOM : BOTTOM}><GlassContainer spacing={BAR.smoothness} animation={null}>
       <BarCtx.Provider value={ctx}>
         <InToolbar.Provider value>
-          <BaseToolbar.Root ref={bar} className="lg-toolbar" style={{position: 'absolute', left: BAR.inset, right: BAR.inset, bottom: BAR.inset, height: BAR.height, display: 'flex',
+          <BaseToolbar.Root ref={bar} className="lg-toolbar" style={{position: 'absolute', ...box, ...(lead ? {left: `calc(${lead} + ${box.left}px)`} : null), display: 'flex',
             justifyContent: 'center', alignItems: 'center', ...style, ...lift}}>{shown}</BaseToolbar.Root>
         </InToolbar.Provider>
       </BarCtx.Provider>
-    </GlassContainer>
+    </GlassContainer></MetricsCtx.Provider>
   );
 }
 
-/** A top bar's item platters, `top` CSS px below the screen's top (default 62): `<ToolbarGroup placement="leading">` from the left, `placement="principal"` centred, the others from the right. */
-export function TopBar({children, top = 62, style}: {children?: ReactNode; top?: number; style?: CSSProperties}) {
+export type BarFrameValue = {top: number; side: number; margin?: number; title?: [number, number]; plain?: boolean; contentTop?: number; leadInset?: number; leadVar?: string};
+export const BarFrame = createContext<BarFrameValue | null>(null);
+export const frameLead = (f: BarFrameValue | null): string | null =>
+  f && (f.leadInset != null || f.leadVar != null) ? (f.leadVar ? `var(${f.leadVar}, ${f.leadInset ?? 0}px)` : `${f.leadInset ?? 0}px`) : null;
+const SCREEN_BAR: Record<Idiom, BarFrameValue> = {phone: {top: 62, side: 16}, pad: {top: 10, side: 10, margin: 20}};
+export const useBarFrame = (): BarFrameValue => { const own = useContext(BarFrame), idiom = useGlassIdiom(); return own ?? SCREEN_BAR[idiom]; };
+
+export const TopEdgeMarked = createContext(false);
+const BAR_TITLE = {line: 20.4, gap: 8, margin: 20};
+/** A top bar's item platters, `top` CSS px below the screen's top (default 62; in a `<Sheet>` its own: 16, floating 10): `<ToolbarGroup placement="leading">` from the left, `placement="principal"` centred, the others from the right. `title`: the bar's title, text without a platter (a navigation bar's inline title): with it the content scrolling under the bar blurs progressively; `titleAlignment`: centred where it fits (default), or always leading. */
+export function TopBar({children, title, titleAlignment = 'center', top: given, style}: {children?: ReactNode; title?: ReactNode; titleAlignment?: 'center' | 'leading'; top?: number; style?: CSSProperties}) {
+  const frame = useBarFrame(), top = given ?? frame.top, marked = useContext(TopEdgeMarked);
   const sides: Record<'leading' | 'principal' | 'trailing', ReactNode[]> = {leading: [], principal: [], trailing: []};
   let last: keyof typeof sides = 'trailing';
   for (const c of flatChildren(children)) {
@@ -160,16 +178,31 @@ export function TopBar({children, top = 62, style}: {children?: ReactNode; top?:
     last = p === 'leading' || p === 'principal' ? p : 'trailing';
     sides[last].push(c);
   }
-  const lead = mergeGroups(sides.leading), principal = mergeGroups(sides.principal), trail = mergeGroups(sides.trailing);
+  const leadSide = mergeGroups(sides.leading), principal = mergeGroups(sides.principal), trail = mergeGroups(sides.trailing);
   const side = (list: ReactNode[], slot: string) => <div data-lg-exact="" data-lg-slot={slot} style={{position: 'relative', display: 'flex', alignItems: 'center'}}>{list}</div>;
   const backdrop = useRef<HTMLDivElement>(null);
+  const scheme = useGlassScheme(), dpr = useGlassDpr(), bar = useRef<HTMLDivElement>(null), titleRef = useRef<HTMLSpanElement>(null), [lead, setLead] = useState<number | null>(null);
+  const th = Math.ceil(BAR_TITLE.line * dpr - 1e-9) / dpr, tt = (TOP.height - th) / 2, tat = Math.floor(tt);
+  useLayoutEffect(() => {
+    const el = titleRef.current, root = bar.current;
+    if (!el || !root) { if (lead !== null) setLead(null); return; }
+    const slot = (name: string) => root.querySelector<HTMLElement>(`[data-lg-slot="${name}"]`);
+    const leading = slot('leading'), trailing = slot('trailing'), trail = trailing && trailing.offsetWidth ? trailing.offsetLeft : Infinity;
+    const next = titleAlignment === 'leading' || (root.offsetWidth + el.offsetWidth) / 2 > trail - BAR_TITLE.gap ? (leading && leading.offsetWidth ? leading.offsetWidth + BAR_TITLE.gap : Math.max(0, (frame.margin ?? BAR_TITLE.margin) - frame.side)) : null;
+    if (next !== lead) setLead(next);
+  });
   return (
-    <MetricsCtx.Provider value={TOP}>
+    <MetricsCtx.Provider value={frame.plain ? PLAIN : TOP}><Plain.Provider value={!!frame.plain}>
       <div ref={backdrop} aria-hidden style={{position: 'absolute', left: 0, right: 0, top, height: 54, pointerEvents: 'none'}} />
       <GlassContainer spacing={BAR.smoothness} animation={null} backdrop={backdrop}>
         <InToolbar.Provider value>
-        <BaseToolbar.Root className="lg-topbar" style={{position: 'absolute', left: 16, right: 16, top, height: TOP.height, display: 'flex', justifyContent: 'space-between', alignItems: 'center', ...style}}>
-          {side(lead, 'leading')}{side(trail, 'trailing')}
+        <BaseToolbar.Root ref={bar} className="lg-topbar" {...(marked ? {} : {'data-lg-edge': 'top'})} style={{position: 'absolute', left: frame.leadVar ? `calc(var(${frame.leadVar}, ${frame.leadInset ?? 0}px) + ${frame.side}px)` : (frame.leadInset ?? 0) + frame.side, right: frame.side, top, height: TOP.height, display: 'flex', justifyContent: 'space-between', alignItems: 'center', ...style}}>
+          {title != null && title !== false && <GlassLayer data-lg-bar-title="" data-lg-floating="" data-lg-pocket-region={`0 ${TOP.height}`}
+            style={{position: 'absolute', left: lead ?? 0, right: 0, top: tat, height: Math.ceil(tt + th) - tat, display: 'flex', justifyContent: lead === null ? 'center' : 'flex-start', alignItems: 'flex-start',
+              pointerEvents: 'none', color: `var(--lg-floating, ${scheme === 'dark' ? '#fff' : '#000'})`, fontSize: 17, fontWeight: 600, lineHeight: `${th}px`, whiteSpace: 'nowrap'}}>
+            <span ref={titleRef} className="lg-nav-title" style={{position: 'relative', top: tt - tat, pointerEvents: 'auto'}}>{title}</span>
+          </GlassLayer>}
+          {side(leadSide, 'leading')}{side(trail, 'trailing')}
           {
 }
           {principal.length > 0 && <div style={{position: 'absolute', left: 0, right: 0, top: 0, height: TOP.height, display: 'flex', justifyContent: 'center', alignItems: 'center', pointerEvents: 'none'}}>
@@ -178,7 +211,7 @@ export function TopBar({children, top = 62, style}: {children?: ReactNode; top?:
         </BaseToolbar.Root>
         </InToolbar.Provider>
       </GlassContainer>
-    </MetricsCtx.Provider>
+    </Plain.Provider></MetricsCtx.Provider>
   );
 }
 
@@ -186,7 +219,7 @@ type GroupProps = Omit<GlassProps, 'radius'> & {sharedBackground?: boolean; plac
   fill?: boolean};
 /** Items on one platter, shared with the groups beside it unless a `<ToolbarSpacer>` separates them. `sharedBackground={false}`: the same layout without the glass. A prominent item gets a platter of its own. */
 export function ToolbarGroup({children, sharedBackground = true, placement: _placement, animated = true, leaving = null, fill = false, style, ...rest}: GroupProps) {
-  const M = useContext(MetricsCtx);
+  const M = useContext(MetricsCtx), plain = useContext(Plain);
   const box: CSSProperties = {display: 'flex', alignItems: 'center', justifyContent: 'center', flex: 'none', boxSizing: 'border-box', height: M.height,
     minWidth: M.height, padding: `0 ${M.cell}px`, gap: M.cell * 2 + M.gap, ...(fill ? {flex: FILL_FLEX} : null), ...style};
   const segments: {items: ReactNode[]; prominent?: ItemProps}[] = [];
@@ -203,8 +236,8 @@ export function ToolbarGroup({children, sharedBackground = true, placement: _pla
   return <Leaving.Provider value={gone}>{shown.map((g, i) => (
     <Fragment key={i}>
       {i > 0 && !gone ? <ToolbarSpacer /> : null}
-      <Bare.Provider value={!sharedBackground && !g.prominent}><Lone.Provider value={g.items.length === 1}>
-        <Platter items={g.items} box={box} animated={animated} fill={fill} glass={g.prominent ? {prominent: true, bar: true, tint: g.prominent.tint, disabled: g.prominent.disabled} : sharedBackground ? rest : null} />
+      <Bare.Provider value={(!sharedBackground || plain) && !g.prominent}><Lone.Provider value={g.items.length === 1}>
+        <Platter items={g.items} box={box} animated={animated} fill={fill} glass={g.prominent ? {prominent: true, bar: true, tint: g.prominent.tint, disabled: g.prominent.disabled} : sharedBackground && !plain ? rest : null} />
       </Lone.Provider></Bare.Provider>
     </Fragment>
   ))}</Leaving.Provider>;
@@ -281,8 +314,9 @@ function MenuBarItem({menu, menuOpen, onMenuOpenChange, safeArea, ...item}: Item
 }
 
 function BarItem({icon, children, style, prominent = false, tint, disabled = false, identifier, href, target, rel, hostRef, ref: given, menu: _menu, menuOpen: _o, onMenuOpenChange: _c, safeArea: _s, ...rest}: ItemElementProps & {hostRef?: React.Ref<HTMLSpanElement>}) {
+  const touch = useTouchAction();
   const setRef = (el: HTMLSpanElement | null) => { for (const r of [hostRef, given]) { if (typeof r === 'function') r(el); else if (r) (r as {current: HTMLSpanElement | null}).current = el; } };
-  const lone = useContext(Lone), bare = useContext(Bare), M = useContext(MetricsCtx), changed = useLayoutChanged(), dpr = typeof devicePixelRatio === 'number' ? devicePixelRatio : 3;
+  const lone = useContext(Lone), bare = useContext(Bare), M = useContext(MetricsCtx), changed = useLayoutChanged(), dpr = useGlassDpr();
   const symbolic = icon != null && children == null;
   const entry = useIcon(typeof icon === 'string' ? icon : '', FONT, 'bar');
   const pad = lone ? (symbolic ? 0 : M.loneText) : M.pad, content = useRef<HTMLSpanElement>(null), [width, setWidth] = useState<number>();
@@ -304,7 +338,7 @@ function BarItem({icon, children, style, prominent = false, tint, disabled = fal
     {children != null ? <span style={{display: 'block'}}>{children}</span> : null}
   </>;
   const tone = prominent ? null : disabled ? 'tertiary-label' : tint && !tint.startsWith('#') ? tint as SystemColor : bare ? 'label' : null;
-  const press = usePressHighlight(M === TOP ? ITEM_PRESS.top : ITEM_PRESS.bottom);
+  const press = usePressHighlight(M === BOTTOM ? ITEM_PRESS.bottom : ITEM_PRESS.top);
   const inBar = useContext(InToolbar), link = href !== undefined;
   const Part = (link ? (inBar ? BaseToolbar.Link : 'a') : inBar ? BaseToolbar.Button : BaseButton) as React.ElementType;
   const kind = link ? {href, target, rel, ...(disabled ? {'aria-disabled': true, onClickCapture: (e: React.MouseEvent) => e.preventDefault()} : null)}
@@ -312,12 +346,12 @@ function BarItem({icon, children, style, prominent = false, tint, disabled = fal
   const itemId = identifier !== undefined ? `id:${identifier}` : typeof icon === 'string' ? `image:${icon}` : typeof children === 'string' && children ? `title:${children}` : undefined;
   const {onPointerDown: given_down, onClick, tabIndex, ...attrs} = rest;
   return (
-    <Part ref={setRef} {...kind} data-lg-ring={M === TOP ? 'clipped' : ''} data-lg-item-id={itemId} {...attrs} {...(tabIndex !== undefined ? {tabIndex} : null)}
+    <Part ref={setRef} {...kind} data-lg-ring={M !== BOTTOM ? 'clipped' : ''} data-lg-item-id={itemId} {...attrs} {...(tabIndex !== undefined ? {tabIndex} : null)}
       onPointerDown={(e: React.PointerEvent) => { given_down?.(e as unknown as React.PointerEvent<HTMLSpanElement>); press(e as unknown as React.PointerEvent<HTMLSpanElement>); }}
       onClick={(e: React.MouseEvent) => onClick?.(e as unknown as React.MouseEvent<HTMLSpanElement>)}
-      style={{position: 'relative', display: 'flex', color: 'inherit', textDecoration: 'none', alignItems: 'center', justifyContent: 'center', flex: 'none', height: BAR.host, width, touchAction: 'none',
+      style={{position: 'relative', display: 'flex', color: 'inherit', textDecoration: 'none', alignItems: 'center', justifyContent: 'center', flex: 'none', height: BAR.host, width, touchAction: touch,
       fontSize: FONT, fontWeight: 400, lineHeight: `${lineHeight(FONT, dpr)}px`, whiteSpace: 'nowrap', userSelect: 'none',
-      ...(M === TOP ? {'--lg-ring-top': '4px', '--lg-ring-bottom': '4px'} : null), ...style} as React.CSSProperties}>
+      ...(M !== BOTTOM ? {'--lg-ring-top': '4px', '--lg-ring-bottom': '4px'} : null), ...style} as React.CSSProperties}>
       {
 }
       <span {...{drawable: ""}} data-lg-item="" style={{display: 'flex', alignItems: 'center', justifyContent: 'center', width: '100%', height: '100%'}}>

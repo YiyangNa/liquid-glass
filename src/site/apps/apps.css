@@ -29,8 +29,8 @@
 .pv-title { display: flex; flex-direction: column; align-items: center; padding: 0 14px; }
 .pv-title b { font-size: 15px; line-height: 18px; font-weight: 600; }
 .pv-title span { font-size: 12px; line-height: 14px; }
-.pv-full { flex: none; width: 402px; height: 874px; background: #000 center / cover; }
-.pv-pager { width: 402px; height: 874px; overflow: hidden; touch-action: none; }
+.pv-full { flex: none; width: 402px; height: var(--app-h, 874px); background: #000 center / cover; }
+.pv-pager { width: 402px; height: var(--app-h, 874px); overflow: hidden; touch-action: none; }
 .pv-track { display: flex; height: 100%; }
 
 .pv-tile { position: relative; }
@@ -64,7 +64,7 @@
 .nt-row-sub b { font-weight: 400; color: var(--label); opacity: .8; }
 .nt-none { padding-top: 120px; text-align: center; color: var(--secondary); }
 .nt-count { padding: 20px 0; text-align: center; font-size: 13px; color: var(--secondary); }
-.nt-page { position: relative; min-height: 874px; padding: 108px 24px 140px; box-sizing: border-box; color: var(--label); }
+.nt-page { position: relative; min-height: var(--app-h, 874px); padding: 108px 24px 140px; box-sizing: border-box; color: var(--label); }
 .nt-stamp { margin-bottom: 14px; text-align: center; font-size: 13px; line-height: 16px; color: var(--secondary); }
 .nt-body { outline: none; font-size: 17px; line-height: 24px; caret-color: #e0a800; user-select: text; -webkit-user-select: text; }
 .nt-body h1 { margin: 0 0 8px; font-size: 28px; line-height: 34px; font-weight: 700; }

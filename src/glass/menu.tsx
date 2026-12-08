@@ -2,8 +2,9 @@ import {createContext, useContext, useEffect, useId, useLayoutEffect, useRef, us
 import {createPortal} from 'react-dom';
 import {useFloating, useInteractions, useListNavigation, useTypeahead} from '@floating-ui/react';
 import {commit, frameLoop, frameNow} from './frame';
+import {decelerate, rubberBand} from './scrollPhysics';
 import {Button, type ButtonProps} from './button';
-import {Glass, GlassContainer, GlassLayer, NamedIcon, useFrameScope, useGlassInvalidate, useGlassPage, useLayoutChanged, useIcon, Vibrant} from './react';
+import {Glass, GlassContainer, GlassLayer, NamedIcon, useFrameScope, useGlassDpr, useGlassIdiom, useGlassInvalidate, useGlassPage, useGlassScheme, useGlassSizeClass, useLayoutChanged, useRootResize, TouchPan, useIcon, Vibrant, type Idiom, useSafeArea} from './react';
 import {layoutBox} from './renderer';
 import type {GlassMotion} from './renderer';
 import {ContextMenuMorph, MenuMorph, spring, step, to, type PanelMorph, type Spring} from './menuMorph';
@@ -11,11 +12,25 @@ import {supercircleURL} from './supercircle';
 import {fallbackInk, MaterialInk} from './iconFallback';
 
 function HighlightShape({dpr, opacity, shape}: {dpr: number; opacity: number; shape?: (el: HTMLImageElement | null) => void}) {
-  return <img alt="" draggable={false} src={supercircleURL(W - 20, ROW, ROW / 2, dpr)} data-lg-highlight="" style={{display: 'block', width: W - 20, height: ROW, opacity}} ref={shape} />;
+  const {W, ROW, PAD, HL} = useMetrics();
+  return <img alt="" draggable={false} src={supercircleURL(W - 2 * PAD, ROW, HL, dpr)} data-lg-highlight="" style={{display: 'block', width: W - 2 * PAD, height: ROW, opacity}} ref={shape} />;
 }
 const same = (a: Section[] | null | undefined, b: Section[] | undefined): boolean => !!a === !!b && (!a || a.length === b!.length && a.every((s, i) => s.title === b![i].title && s.items.length === b![i].items.length
   && s.items.every((e, k) => e.part === b![i].items[k].part && same(e.sub, b![i].items[k].sub))));
-const MAX_H = 520, W = 250, ROW = 42, PAD = 10, GAP = 21, HEADER = 121 / 3, INSET = 28, CHECK = 15, ICON = 36, ICON_X = 40, TITLE_TOP = 32 / 3, SUB_TITLE = 62;
+interface Metrics { W: number; ROW: number; PAD: number; GAP: number; HEADER: number; HEADER_OVERLAP: number; HEADER_TOP: number; HEADER_FONT: number; HEADER_LINE: number;
+  INSET: number; CHECK: number; CHECK_X: number; CHECK_FONT: number; ICON: number; ICON_X: number; SECTION_ICON: boolean; TITLE_TOP: number;
+  SUB_TITLE: number; MAX_H: number; IND_INSET: number; RADIUS: number; HL: number; SEP: number; FONT: number; LINE: number; CHEVRON: number; SUBMENU: number }
+const PHONE: Metrics = {W: 250, ROW: 42, PAD: 10, GAP: 21, HEADER: 121 / 3, HEADER_OVERLAP: 2, HEADER_TOP: 12, HEADER_FONT: 13, HEADER_LINE: 47 / 3,
+  INSET: 28, CHECK: 15, CHECK_X: 21, CHECK_FONT: 17, ICON: 36, ICON_X: 40, SECTION_ICON: false, TITLE_TOP: 32 / 3,
+  SUB_TITLE: 62, MAX_H: 520, IND_INSET: 33, RADIUS: 32, HL: 21, SEP: 24, FONT: 17, LINE: 61 / 3, CHEVRON: 31, SUBMENU: 0};
+const PAD_METRICS: Metrics = {W: 224, ROW: 38, PAD: 8, GAP: 17, HEADER: 34.5, HEADER_OVERLAP: 0, HEADER_TOP: 14, HEADER_FONT: 12, HEADER_LINE: 14.5,
+  INSET: 20, CHECK: 12, CHECK_X: 16, CHECK_FONT: 15, ICON: 35, ICON_X: 33, SECTION_ICON: true, TITLE_TOP: 9.5,
+  SUB_TITLE: 54, MAX_H: 520, IND_INSET: 27, RADIUS: 26, HL: 18, SEP: 20, FONT: 15, LINE: 18, CHEVRON: 24, SUBMENU: 12};
+export const MENU_METRICS: Record<Idiom, Metrics> = {phone: PHONE, pad: PAD_METRICS};
+export const menuMetrics = (base: Metrics, sections: Section[] | null): Metrics =>
+  base.SUBMENU && sections?.some((s) => s.items.some((e) => e.sub)) ? {...base, W: base.W + base.SUBMENU} : base;
+const MetricsCtx = createContext<Metrics | null>(null);
+const useMetrics = () => { const given = useContext(MetricsCtx), idiom = useGlassIdiom(); return given ?? MENU_METRICS[idiom]; };
 
 /** Props of `MenuItem`. */
 export interface MenuItemProps {
@@ -92,15 +107,17 @@ function sectionsOf(box: Element, parts: Map<Element, Part>): Section[] {
   return parse();
 }
 
-type Laid = {rows: {item: Entry; y: number}[]; headers: {title: string; y: number}[]; separators: number[]; height: number; view: number};
-function layout(sections: Section[], reversed: boolean, titled = false): Laid {
+type Laid = {rows: {item: Entry; y: number; sectionIcon: boolean}[]; headers: {title: string; y: number}[]; separators: number[]; height: number; view: number};
+function layout(m: Metrics, sections: Section[], reversed: boolean, titled = false): Laid {
+  const {ROW, PAD, GAP, HEADER, HEADER_OVERLAP, SUB_TITLE, MAX_H} = m;
   const list = reversed ? [...sections].reverse().map((s) => ({...s, items: [...s.items].reverse()})) : sections;
   const out: Laid = {rows: [], headers: [], separators: [], height: 0, view: 0};
   let y = titled ? SUB_TITLE - PAD : 0;
   list.forEach((s, k) => {
     if (k || titled) { if (!titled || k) out.separators.push(y + PAD); y += s.title ? PAD + 1 : titled && !k ? GAP - 1 : GAP; } else if (!s.title) y = PAD;
-    if (s.title) { out.headers.push({title: s.title, y}); y += HEADER - 2; }
-    for (const item of s.items) { out.rows.push({item, y}); y += ROW; }
+    if (s.title) { out.headers.push({title: s.title, y}); y += HEADER - HEADER_OVERLAP; }
+    const sectionIcon = s.items.some((e) => e.part.props.icon != null);
+    for (const item of s.items) { out.rows.push({item, y, sectionIcon}); y += ROW; }
   });
   out.height = y + PAD; out.view = Math.min(out.height, MAX_H);
   return out;
@@ -156,19 +173,21 @@ export function Menu(props: MenuProps) {
 export type MenuSource = {source: () => HTMLElement | null; target: () => HTMLElement | null; copy: (motion: GlassMotion, rect: {w: number; h: number}) => ReactNode; content: boolean;
   scheme?: () => 'light' | 'dark' | undefined};
 
-export function useMenuPresenter({children, open: given, onOpenChange, safeArea = [62, 0, 34, 0], scrollBy, order = 'automatic', source, target, copy, content, scheme, context}: MenuSource &
+export function useMenuPresenter({children, open: given, onOpenChange, safeArea: safeAreaGiven, scrollBy, order = 'automatic', source, target, copy, content, scheme, context}: MenuSource &
   {children: ReactNode; open?: boolean; onOpenChange?: (open: boolean) => void; safeArea?: [number, number, number, number]; scrollBy?: number; order?: MenuOrder;
-   context?: {place: (source: {x: number; y: number; w: number; h: number}, h: number) => {x: number; y: number; up: boolean}}}) {
-  const page = useGlassPage();
+   context?: {place: (source: {x: number; y: number; w: number; h: number}, h: number, w: number) => {x: number; y: number; up: boolean}}}) {
+  const safeArea = useSafeArea(safeAreaGiven);
+  const page = useGlassPage(), rootScheme = useGlassScheme(), sizeClass = useGlassSizeClass();
   const [own, setOwn] = useState(false), open = given ?? own;
   const set = (v: boolean) => { if (given === undefined) setOwn(v); onOpenChange?.(v); };
   const keyOpen = useRef<'first' | 'last' | null>(null);
   const openByKey = (row: 'first' | 'last') => { keyOpen.current = row; set(true); };
-  const [place, setPlace] = useState<{x: number; y: number; up: boolean; reversed: boolean; align: number; bounds: {w: number; h: number; top: number; bottom: number}; button: {x: number; y: number; w: number; h: number}; scheme?: 'light' | 'dark'} | null>(null);
+  const [place, setPlace] = useState<{x: number; y: number; up: boolean; reversed: boolean; align: number; bounds: {w: number; h: number; top: number; bottom: number}; button: {x: number; y: number; w: number; h: number}; scheme?: 'light' | 'dark'; rootScheme: 'light' | 'dark'} | null>(null);
   const morph = useRef<PanelMorph | null>(null), [closing, setClosing] = useState(false), [, poke] = useState(0);
   const portalKey = useId(), [morphing, setMorphing] = useState(false);
-  const dpr = typeof devicePixelRatio === 'number' ? devicePixelRatio : 3;
+  const dpr = useGlassDpr();
   const box = useRef<HTMLSpanElement>(null), [sections, setSections] = useState<Section[] | null>(null);
+  const M = menuMetrics(useMetrics(), sections), {W} = M;
   const [collection] = useState<Collection>(() => {
     let queued = false;
     const c: Collection = {parts: new Map(), changed: () => {
@@ -217,6 +236,18 @@ export function useMenuPresenter({children, open: given, onOpenChange, safeArea 
     const preview = round(c + hp * -.5);
     return round((preview + H * .5) + H * -.5);
   };
+  const prevSizeClass = useRef(sizeClass), idiomNow = useGlassIdiom(), prevIdiom = useRef(idiomNow);
+  useLayoutEffect(() => {
+    if (prevSizeClass.current === sizeClass && prevIdiom.current === idiomNow) return;
+    prevSizeClass.current = sizeClass; prevIdiom.current = idiomNow;
+    clearTimeout(gesture.current?.timer); gesture.current?.off(); gesture.current = null;
+    if (open || morph.current || place) {
+      morph.current = null;
+      setClosing(false);
+      setPlace(null);
+      if (open) set(false);
+    }
+  });
   useLayoutEffect(() => {
     const glass = glassEl(), root = page() ?? glass?.closest<HTMLElement>('canvas > [drawable]') ?? null;
     if (!open) {
@@ -227,33 +258,36 @@ export function useMenuPresenter({children, open: given, onOpenChange, safeArea 
     if (!root || !glass || !sections) return;
     const b = layoutBox(glass, root), v = layoutBox(root, root), [top, right, bottom, left] = safeArea;
     if (!(b.w > 0 && b.h > 0)) { const f = requestAnimationFrame(() => poke((n) => n + 1)); return () => cancelAnimationFrame(f); }
-    const at0 = context ? context.place(b, layout(sections, false).view) : null;
-    const up = at0 ? at0.up : b.y + b.h / 2 >= v.h / 2, reversed = !at0 && up && reverses(order, glass), h = layout(sections, reversed).view;
+    const at0 = context ? context.place(b, layout(M, sections, false).view, W) : null;
+    const up = at0 ? at0.up : b.y + b.h / 2 >= v.h / 2, reversed = !at0 && up && reverses(order, glass), h = layout(M, sections, reversed).view;
     const c = b.x + b.w / 2;
-    const align = at0 ? .5 : Math.abs(c - v.w / 2) <= 20 ? .5 : c < v.w / 2 ? 0 : 1;
+    const align = at0 ? .5 : Math.abs(c - v.w / 2) <= v.w * 0.05 ? .5 : c < v.w / 2 ? 0 : 1;
     let x = at0 ? at0.x : align === .5 ? px(c - W / 2) : align === 0 ? px(b.x) : px(b.x + b.w) - W;
     if (!at0) x = Math.max(Math.max(8, left), Math.min(x, v.w - Math.max(8, right) - W));
     let y = at0 ? at0.y : up ? px(b.y + b.h) - h : below(b, h);
     if (!at0) y = Math.max(Math.max(8, top), Math.min(y, v.h - Math.max(8, bottom) - h));
     const button = {x: b.x, y: b.y, w: b.w, h: b.h};
     if (!morph.current || morph.current.phase === 'close') {
-      morph.current ??= context ? new ContextMenuMorph(button, {x, y, w: W, h}) : new MenuMorph(button, {x, y, w: W, h}, dpr);
+      morph.current ??= context ? new ContextMenuMorph(button, {x, y, w: W, h}, M.RADIUS) : new MenuMorph(button, {x, y, w: W, h}, dpr, M.RADIUS);
       morph.current.go('open', clock());
       setClosing(false);
     }
     morph.current.place(button, {x, y, w: W, h});
     const bounds = {w: v.w, h: v.h, top, bottom};
-    setPlace((p) => p && p.x === x && p.y === y && p.up === up && p.reversed === reversed && p.align === align && p.bounds.h === v.h ? p : {x, y, up, reversed, align, bounds, button, scheme: p ? p.scheme : scheme?.()});
+    setPlace((p) => p && p.x === x && p.y === y && p.up === up && p.reversed === reversed && p.align === align && p.bounds.w === v.w && p.bounds.h === v.h
+      && p.button.x === button.x && p.button.y === button.y ? p : {x, y, up, reversed, align, bounds, button, scheme: p ? p.scheme : scheme?.(), rootScheme: p ? p.rootScheme : rootScheme});
   });
   const isClosing = closing || (!open && !!morph.current);
   const root = page() ?? glassEl()?.closest<HTMLElement>('canvas > [drawable]') ?? null, shown = !!place && (open || isClosing);
+  useRootResize(shown, () => poke((n) => n + 1));
+  const panelScheme = place && place.rootScheme === rootScheme ? place.scheme : undefined;
   const nodes = <>
     <Collect.Provider value={collection}><span ref={box} style={{display: 'none'}}>{children}</span></Collect.Provider>
     {
 }
-    {shown && root && morph.current && sections && createPortal(<div style={{display: 'contents'}} onPointerDown={stop} onPointerMove={stop} onPointerUp={stop} onPointerCancel={stop} onClick={stop}><Panel sections={sections} {...place!} dpr={dpr} morph={morph.current} copy={copy} content={content} scheme={place!.scheme}
+    {shown && root && morph.current && sections && createPortal(<div style={{display: 'contents'}} onPointerDown={stop} onPointerMove={stop} onPointerUp={stop} onPointerCancel={stop} onClick={stop}><TouchPan value="none"><MetricsCtx.Provider value={M}><Panel sections={sections} {...place!} dpr={dpr} morph={morph.current} copy={copy} content={content} scheme={panelScheme}
       close={() => set(false)} gone={() => { morph.current = null; setClosing(false); setPlace(null); }} closing={isClosing} scrollBy={scrollBy}
-      held={gesture.current?.handoff ?? heldOutside.current} target={target} portalKey={portalKey} onMorphing={setMorphing} keyOpen={keyOpen} /></div>, root)}
+      held={gesture.current?.handoff ?? heldOutside.current} target={target} portalKey={portalKey} onMorphing={setMorphing} keyOpen={keyOpen} /></MetricsCtx.Provider></TouchPan></div>, root)}
   </>;
   return {press, presentHeld, open, set, openByKey, shown, closing: isClosing, morphing, portalKey, nodes};
 }
@@ -264,12 +298,13 @@ function probeNow(): number { return (window as unknown as {__submenuNow?: numbe
 function clock() { return probeNow() / 1000; }
 
 const SUB_GEO = [0.4, 0.85] as const, SUB_EXPAND = [0.2, 1] as const, SUB_BACK = [0.4, 1] as const, SUB_COLLAPSE = [0.5, 1] as const;
+const CASC_GEO = [0.32, 0.85] as const, CASC_FADE = [0.25, 1] as const, CASC_SCALE = 0.2, CASC_H0 = 44;
 const SUB_OFFSET = 12, SUB_SCALE = 0.97, SUB_HOVER = 500;
 type Rect = {x: number; y: number; w: number; h: number};
 type Host = {at: [number, number]; top0: number; left: number; h0: number; a0: [number, number]; top1: number; h1: number; a1y: number; row: number};
-type List = {sections: Section[]; laid: Laid; title?: MenuItemProps; titleLead?: number; parent: number; row: number; frame: Rect; from: Rect;
+type List = {sections: Section[]; laid: Laid; metrics?: Metrics; cascaded?: boolean; casc?: {ax: number; ay: number; h0: number; bh: Spring}; title?: MenuItemProps; titleLead?: number; parent: number; row: number; frame: Rect; from: Rect;
   geo: Spring; expand: Spring; scale: Spring; dim: Spring; leaving: boolean; motion: GlassMotion; scroll?: Scroll; host?: Host; widths?: number; carried?: number; fade?: Spring;
-  live?: {spacing: number; gaussian: number; material: {size: [number, number]; progress: number; rim?: number} | null; copies: [number, number] | null};
+  live?: {spacing: number; gaussian: number; material: {size: [number, number]; progress: number; rim?: number} | null; scheme?: 'light' | 'dark' | null; copies: [number, number] | null};
   el?: HTMLElement | null; content?: HTMLElement | null; parts?: {regular?: HTMLElement | null; bold?: HTMLElement | null; right?: HTMLElement | null; svg?: SVGElement | null; boldIcon?: HTMLElement | null; icon?: HTMLElement | null; hl?: HTMLImageElement | null}};
 type Scroll = {offset: number; max: number; v: number; frame: number; ind: [number, number][]; held: boolean; el?: HTMLElement | null; bar?: HTMLElement | null};
 type Sel = {hot: number | null; y: Spring; color: Spring; root: Spring; t: number; loop: ReturnType<typeof frameLoop>; el?: HTMLElement | null};
@@ -279,11 +314,15 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
   align: number; bounds: {w: number; h: number; top: number; bottom: number}; scrollBy?: number;
   dpr: number; close: () => void; morph: PanelMorph; copy: MenuSource['copy']; content: boolean; scheme?: 'light' | 'dark'; button: {x: number; y: number; w: number; h: number}; gone: () => void; closing: boolean;
   held: Handoff | null; target: () => HTMLElement | null; portalKey: string; onMorphing: (running: boolean) => void; keyOpen: {current: 'first' | 'last' | null}}) {
-  const laid = layout(sections, reversed), checks = sections.some((s) => s.items.some((i) => i.part.props.checked !== undefined)), lead = INSET + (checks ? CHECK : 0);
+  const M = useMetrics(), {W, ROW, PAD, INSET, CHECK, RADIUS, FONT, LINE, IND_INSET} = M;
+  const idiom = useGlassIdiom(), sizeClass = useGlassSizeClass(), cascade = idiom === 'pad' && sizeClass === 'regular';
+  const laid = layout(M, sections, reversed), checks = sections.some((s) => s.items.some((i) => i.part.props.checked !== undefined)), lead = INSET + (checks ? CHECK : 0);
   const invalidate = useGlassInvalidate(), scope = useFrameScope();
   const [panelMotion] = useState<GlassMotion>(() => ({scale: [1, 1], translation: [0, 0], shape: [1, 1]})), [sourceMotion] = useState<GlassMotion>(() => ({scale: [1, 1], translation: [0, 0], shape: [1, 1]}));
   const [live] = useState(() => ({spacing: 0, gaussian: 0, material: null as {size: [number, number]; progress: number; from?: [number, number] | null; rim?: number; split?: {kind: 'button' | 'bar'; progress: number} | null} | null, scheme: null as 'light' | 'dark' | null, copies: null as [number, number] | null})), panelRef = useRef<HTMLSpanElement>(null), contentRef = useRef<HTMLDivElement>(null), sourceRef = useRef<HTMLSpanElement>(null);
-  useState(() => Object.defineProperty(live, 'scheme', {get: () => scheme ?? null, configurable: true}));
+  const schemeRef = useRef(scheme);
+  schemeRef.current = scheme;
+  useState(() => Object.defineProperty(live, 'scheme', {get: () => schemeRef.current ?? null, configurable: true}));
   const [running, setRunning] = useState(true), settledRef = useRef(false), autoOpened = useRef(false);
   const [, rerender] = useState(0);
   const lists = useRef<List[]>([]);
@@ -299,7 +338,7 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
     const H = h.h0 + (h.h1 - h.h0) * p, ay = h.a0[1] + (h.a1y - h.a0[1]) * p, top = h.at[1] - ay * H;
     return {top, menu: top + (h.top0 - h.top1) * p};
   };
-  const rootShift = () => { const L = lists.current[lists.current.length - 1]; return L?.host ? hostOf(L).menu - L.host.top0 : 0; };
+  const rootShift = () => { const L = lists.current[lists.current.length - 1]; return L?.host && !L.cascaded ? hostOf(L).menu - L.host.top0 : 0; };
   const closingHost = useRef<{k: number; alpha: number; h: number} | null>(null);
   const fading = useRef<List[]>([]), [fadeLoop] = useState(() => frameLoop(scope));
   const fadeTick = () => {
@@ -368,7 +407,7 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
         if (S.max > 0 && scrollBy) { S.offset = Math.max(0, Math.min(S.max, S.offset + scrollBy)); applyScroll(root); }
         else if (S.max > 0) showIndicator(S, false);
         const k = laid.rows.findIndex((r) => r.item.part.open && r.item.sub);
-        if (k >= 0 && lists.current.length === 1 && !autoOpened.current) { autoOpened.current = true; push(0, k); }
+        if (k >= 0 && lists.current.length === 1 && !autoOpened.current) { autoOpened.current = true; push(0, k, false); }
       }
       });
       return false;
@@ -406,7 +445,7 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
   };
 
   const syncRows = () => {
-    const hidden = new Set(lists.current.flatMap((L, i) => (i && (L.leaving || L.geo.value !== L.geo.target || L.geo.velocity !== 0) ? [`${L.parent}:${L.row}`] : [])));
+    const hidden = new Set(lists.current.flatMap((L, i) => (i && !L.cascaded && (L.leaving || L.geo.value !== L.geo.target || L.geo.velocity !== 0) ? [`${L.parent}:${L.row}`] : [])));
     lists.current.forEach((P, i) => (i ? P.content : contentRef.current)?.querySelectorAll<HTMLElement>('[data-menu-row]').forEach((r) => { r.style.opacity = hidden.has(`${i}:${r.dataset.menuRow}`) ? '0' : ''; }));
   };
   useLayoutEffect(syncRows);
@@ -418,9 +457,9 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
       const now = probeNow() / 1000, dt = now - stackT.current; stackT.current = now;
       let busy = false;
       const all = lists.current;
-      for (const L of all) for (const c of [L.geo, L.expand, L.scale]) { step(c, dt); busy ||= c.value !== c.target || c.velocity !== 0; }
+      for (const L of all) for (const c of [L.geo, L.expand, L.scale, ...(L.casc ? [L.casc.bh] : [])]) { step(c, dt); busy ||= c.value !== c.target || c.velocity !== 0; }
       const open = all.filter((L) => !L.leaving);
-      open.forEach((L, i) => { if (i < open.length - 1) { const a = 1 - .5 * open[i + 1].geo.value; Object.assign(L.dim, {value: a, target: a, velocity: 0}); } });
+      open.forEach((L, i) => { if (i < open.length - 1 && !open[i + 1].cascaded) { const a = 1 - .5 * open[i + 1].geo.value; Object.assign(L.dim, {value: a, target: a, velocity: 0}); } });
       for (const L of all) { step(L.dim, dt); busy ||= L.dim.value !== L.dim.target || L.dim.velocity !== 0; }
       if (settledRef.current) {
         Object.assign(panelMotion, {scale: [1, 1], translation: [0, 0], shape: [1, 1], radius: undefined});
@@ -430,7 +469,7 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
       }
       all.forEach((L, i) => { if (i) writeList(L); });
       invalidate();
-      const gone = all.filter((L, i) => i && L.leaving && L.geo.value === L.geo.target && L.geo.velocity === 0 && all[L.parent].dim.value === all[L.parent].dim.target);
+      const gone = all.filter((L, i) => i && L.leaving && L.geo.value === L.geo.target && L.geo.velocity === 0 && (!L.cascaded || (L.expand.value === L.expand.target && L.expand.velocity === 0)) && all[L.parent].dim.value === all[L.parent].dim.target);
       syncRows();
       if (gone.length) { lists.current = all.filter((L) => !gone.includes(L)); sels.current.length = Math.min(sels.current.length, lists.current.length); commit(() => rerender((n) => n + 1)); }
       if (!busy) relayout();
@@ -440,7 +479,26 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
   };
   const writeList = (L: List) => {
     const f = L.fade?.value, c0 = f !== undefined ? {k: .2 + .8 * f, alpha: Math.max(0, Math.min(1, f)), h: f} : closingHost.current;
-    const p = L.geo.value, e = Math.max(0, Math.min(1, L.expand.value)), F = L.frame, s = L.scale.value, h = L.host!, {top} = hostOf(L);
+    const p = L.geo.value, e = Math.max(0, Math.min(1, L.expand.value)), F = L.frame, s = L.scale.value, h = L.host!;
+    if (L.cascaded) {
+      const k = c0 ? c0.k : 1;
+      const bh = L.casc ? L.casc.h0 + (F.h - L.casc.h0) * L.casc.bh.value : F.h;
+      const s0 = (CASC_SCALE + (1 - CASC_SCALE) * p) * s, sc = s0 * k;
+      const alpha = Math.max(0, Math.min(1, e)) * (c0 ? c0.alpha : 1);
+      const ax = L.casc ? L.casc.ax : F.w / 2, ay = L.casc ? L.casc.ay : F.h / 2;
+      const u = ax / F.w, v = ay / F.h, px = F.x + ax, py = F.y + ay;
+      const cx1 = px + (.5 - u) * F.w * s0, cy1 = py + (.5 - v) * bh * s0;
+      const c2 = c0 ? [h.at[0] + (cx1 - h.at[0]) * k, h.at[1] + (cy1 - h.at[1]) * k] : [cx1, cy1];
+      Object.assign(L.motion, {scale: [sc, sc], translation: [c2[0] - (F.x + F.w / 2), c2[1] - (F.y + F.h / 2)], shape: [1, bh / F.h], radius: Math.min(RADIUS, bh / 2) * sc});
+      if (L.content) L.content.style.translate = `0px ${(F.h - bh) / 2}px`;
+      if (L.el) { const ph = (v: number) => { const d = v * dpr; return d - Math.floor(d + 1e-6); }; L.el.dataset.lgPhase = `${ph(F.x)} ${ph(F.y)}`; dimLayer(L.el, L.dim.value); }
+      if (L.live) {
+        L.live.material = c0 ? {size: [F.w, F.h], progress: c0.h, rim: Math.max(0, c0.h)} : Math.abs(bh - F.h) > 1e-3 ? {size: [F.w, F.h], progress: 1, rim: 1} : null;
+        L.live.copies = alpha < 1 ? [alpha, 0] : null;
+      }
+      return;
+    }
+    const {top} = hostOf(L);
     const A1y = up ? 1 : 0, w0 = W - 2 * PAD, S = [w0 + (W - w0) * p, ROW + (F.h - ROW) * p], A = L.leaving ? [0, A1y] : [h.a0[0] * (1 - p), h.a0[1] + (A1y - h.a0[1]) * p];
     const P0 = L.leaving ? [PAD, h.row + ROW * A1y] : [PAD + w0 * h.a0[0], h.row + ROW * h.a0[1]], P1 = [0, F.y - h.top1 + A1y * F.h];
     const cur = {x: h.left + P0[0] + (P1[0] - P0[0]) * p - A[0] * S[0], y: top + P0[1] + (P1[1] - P0[1]) * p - A[1] * S[1], w: S[0], h: S[1]};
@@ -472,15 +530,38 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
   };
   const retarget = (geo: readonly [number, number]) => {
     const open = lists.current.filter((L) => !L.leaving), n = open.length;
-    open.forEach((L, i) => to(L.scale, Math.max(.5, Math.min(1, SUB_SCALE ** (n - 1 - i))), geo[0], geo[1]));
+    open.forEach((L, i) => to(L.scale, open.slice(i + 1).some((Q) => !Q.cascaded) ? Math.max(.5, Math.min(1, SUB_SCALE ** (n - 1 - i))) : 1, geo[0], geo[1]));
     to(open[n - 1].dim, 1, SUB_BACK[0], SUB_BACK[1]);
   };
   const top = () => { const open = lists.current.filter((L) => !L.leaving); return lists.current.indexOf(open[open.length - 1]); };
-  const push = (li: number, k: number) => {
+  const push = (li: number, k: number, interactive = true) => {
     const P = lists.current[li], entry = P.laid.rows[k].item, sub = entry.sub;
     if (!sub || entry.part.props.disabled) return;
     clearTimeout(hover.current);
-    const L0 = layout(sub, reversed, true), h = L0.view, n = lists.current.filter((L) => !L.leaving).length;
+    if (cascade) {
+      const childM = menuMetrics(MENU_METRICS[idiom], sub), L0 = layout(childM, sub, false, false), h = L0.view, cw = childM.W;
+      let sx = P.frame.x + P.frame.w - 13, leftOf = false;
+      if (sx + cw > bounds.w - 8) { sx = P.frame.x - cw + 13; leftOf = true; }
+      sx = Math.max(8, Math.min(sx, bounds.w - 8 - cw));
+      const rowY = P.frame.y + P.laid.rows[k].y - scrollOf(P).offset;
+      const sy = Math.max(Math.max(8, bounds.top), Math.min(rowY - PAD, bounds.h - Math.max(8, bounds.bottom) - h));
+      const ax = leftOf ? cw - 5 : 5, ay = Math.max(0, Math.min(h, rowY + ROW / 2 - sy)), h0 = Math.min(CASC_H0, h);
+      const at: [number, number] = [button.x + button.w / 2, button.y + button.h / 2];
+      const host: Host = {at, top0: P.frame.y, left: P.frame.x, h0: P.frame.h, a0: [0, 0], top1: P.frame.y, h1: P.frame.h, a1y: 0, row: 0};
+      const frame = {x: sx, y: sy, w: cw, h};
+      const L: List = {sections: sub, laid: L0, metrics: childM, cascaded: true, casc: {ax, ay, h0, bh: to(spring(0), 1, CASC_GEO[0], CASC_GEO[1])}, title: entry.part.props, parent: li, row: k, frame, from: frame,
+        geo: to(spring(0), 1, CASC_GEO[0], CASC_GEO[1]), expand: to(spring(0), 1, CASC_FADE[0], CASC_FADE[1]), scale: spring(1), dim: spring(1), leaving: false,
+        motion: {scale: [CASC_SCALE, CASC_SCALE], translation: [0, 0], shape: [1, h0 / h]}, host, live: {spacing: 0, gaussian: 0, material: {size: [cw, h], progress: 1, rim: 1}, get scheme() { return schemeRef.current ?? null; }, copies: [0, 0]}};
+      scrollOf(L);
+      lists.current = [...lists.current.slice(0, li + 1), L]; sels.current.length = Math.min(sels.current.length, li + 1);
+      if (interactive) highlight(li, k, true);
+      retarget(CASC_GEO);
+      writeList(L);
+      rerender((r) => r + 1);
+      animate();
+      return;
+    }
+    const L0 = layout(M, sub, reversed, true), h = L0.view, n = lists.current.filter((L) => !L.leaving).length;
     const ps = Math.max(.5, SUB_SCALE ** n), py = up ? P.frame.y + P.frame.h : P.frame.y, rowTop = py + (P.frame.y + P.laid.rows[k].y - scrollOf(P).offset - py) * ps;
     let sy = up ? Math.min(rowTop - SUB_OFFSET, P.frame.y + P.frame.h - SUB_OFFSET - h) : Math.max(rowTop - SUB_OFFSET, P.frame.y + SUB_OFFSET);
     sy = Math.max(Math.max(8, bounds.top), Math.min(sy, bounds.h - Math.max(8, bounds.bottom) - h));
@@ -491,7 +572,7 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
     const host: Host = {at, top0, left: P.frame.x, h0: bottom0 - top0, a0: [(at[0] - P.frame.x) / W, (at[1] - top0) / (bottom0 - top0)], top1, h1, a1y: (at[1] - top1) / h1, row: from.y - top0};
     const L: List = {sections: sub, laid: L0, title: entry.part.props, titleLead: INSET + (pChecks ? CHECK : 0), parent: li, row: k, frame: {x: P.frame.x, y: sy, w: W, h}, from,
       geo: to(spring(0), 1, SUB_GEO[0], SUB_GEO[1]), expand: to(spring(0), 1, SUB_EXPAND[0], SUB_EXPAND[1]), scale: spring(1), dim: spring(1), leaving: false,
-      motion: {scale: [1, 1], translation: [0, 0], shape: [from.w / W, from.h / h]}, host, live: {spacing: 0, gaussian: 0, material: {size: [W, h], progress: 0}, copies: null}};
+      motion: {scale: [1, 1], translation: [0, 0], shape: [from.w / W, from.h / h]}, host, live: {spacing: 0, gaussian: 0, material: {size: [W, h], progress: 0}, get scheme() { return schemeRef.current ?? null; }, copies: null}};
     scrollOf(L);
     lists.current = [...lists.current.slice(0, li + 1), L]; sels.current.length = Math.min(sels.current.length, li + 1);
     highlight(li, k, true);
@@ -504,7 +585,23 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
   };
   const pop = (li: number) => {
     clearTimeout(hover.current);
-    lists.current.forEach((L, i) => { if (i > li && !L.leaving) { L.leaving = true; to(L.geo, 0, SUB_BACK[0], SUB_BACK[1]); to(L.expand, 0, SUB_COLLAPSE[0], SUB_COLLAPSE[1]); const s = sels.current[i]; if (s) to(s.root, 0, .3, 1); } });
+    let hadCascade = false;
+    lists.current.forEach((L, i) => {
+      if (i > li && !L.leaving) {
+        L.leaving = true;
+        if (L.cascaded) {
+          hadCascade = true;
+          to(L.geo, 0, CASC_FADE[0], CASC_FADE[1]);
+          to(L.expand, 0, CASC_FADE[0], CASC_FADE[1]);
+          if (L.casc) Object.assign(L.casc.bh, {target: L.casc.bh.value, velocity: 0});
+        } else {
+          to(L.geo, 0, SUB_BACK[0], SUB_BACK[1]);
+          to(L.expand, 0, SUB_COLLAPSE[0], SUB_COLLAPSE[1]);
+        }
+        const s = sels.current[i]; if (s) to(s.root, 0, .3, 1);
+      }
+    });
+    if (hadCascade) highlight(li, null);
     retarget(SUB_BACK);
     rerender((r) => r + 1);
     animate();
@@ -515,10 +612,10 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
     for (let i = all.length - 1; i >= 0; i--) {
       const L = all[i], el = i ? L.el : panelRef.current?.firstElementChild as HTMLElement | null;
       if (!el || L.leaving) continue;
-      const r = el.getBoundingClientRect(), px = (cx - r.left) * W / r.width, vy = (cy - r.top) * L.laid.view / r.height, py = vy + scrollOf(L).offset;
-      if (px < 0 || px > W || vy < 0 || vy > L.laid.view) continue;
+      const r = el.getBoundingClientRect(), lw = L.frame.w, px = (cx - r.left) * lw / r.width, vy = (cy - r.top) * L.laid.view / r.height, py = vy + scrollOf(L).offset;
+      if (px < 0 || px > lw || vy < 0 || vy > L.laid.view) continue;
       const k = L.laid.rows.findIndex((row) => py >= row.y && py < row.y + ROW);
-      return {li: i, k: k >= 0 && !L.laid.rows[k].item.part.props.disabled ? k : null, title: i > 0 && py >= PAD && py < PAD + ROW};
+      return {li: i, k: k >= 0 && !L.laid.rows[k].item.part.props.disabled ? k : null, title: i > 0 && !L.cascaded && py >= PAD && py < PAD + ROW};
     }
     return null;
   };
@@ -528,9 +625,9 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
     const S = scrollOf(L);
     if (S.el) S.el.style.translate = `0 ${-S.offset}px`;
     if (S.bar && S.max > 0) {
-      const v = L.laid.view, T = v - 66, len = T * (v / L.laid.height) ** .65, over = S.offset < 0 ? -S.offset : S.offset > S.max ? S.offset - S.max : 0, l = Math.max(7, len - over);
+      const v = L.laid.view, T = v - 2 * IND_INSET, len = T * (v / L.laid.height) ** .65, over = S.offset < 0 ? -S.offset : S.offset > S.max ? S.offset - S.max : 0, l = Math.max(7, len - over);
       S.bar.style.height = `${l}px`;
-      S.bar.style.top = `${33 + (S.offset <= 0 ? 0 : S.offset >= S.max ? T - l : (T - len) * S.offset / S.max)}px`;
+      S.bar.style.top = `${IND_INSET + (S.offset <= 0 ? 0 : S.offset >= S.max ? T - l : (T - len) * S.offset / S.max)}px`;
       S.bar.style.opacity = String(opacityAt(S, probeNow() / 1000));
     }
     invalidate();
@@ -558,13 +655,7 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
         const S = L.scroll; if (!S) continue;
         const dragging = pressed.current?.scrolling && L === lists.current[top()];
         if (!dragging) {
-          const edge = S.offset < 0 ? 0 : S.offset > S.max ? S.max : null;
-          if (S.v || edge !== null) {
-            const E = (z: number) => (z < -.5 ? Math.exp(z) : 1 + z * (1 + .5 * z)), a = E(Math.log(.998) * dt), b = edge === null ? 1 : E(-.01005 * dt), e = edge ?? 0;
-            S.offset = e + (S.offset - e) * b + (.998 * b * S.v * (1 - a)) / (1 - .998); S.v *= a * b;
-            if (edge !== null && Math.abs(S.offset - edge) < 0.25 / dpr && Math.abs(S.v) < .005) { S.offset = edge; S.v = 0; }
-            else if (edge === null && Math.abs(S.v) < .01) S.v = 0;
-          }
+          decelerate(S, S.max, dt, dpr);
           if (!S.v && S.held) { const now = probeNow() / 1000; S.held = false; S.ind = [[now, 1], [now + 1, 1], [now + 1.25, 0]]; }
         }
         applyScroll(L);
@@ -574,7 +665,6 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
     };
     if (tick()) scrollLoop.start(tick);
   };
-  const rubber = (raw: number, max: number, d: number) => raw < 0 ? -(1 - 1 / (-raw * .55 / d + 1)) * d : raw > max ? max + (1 - 1 / ((raw - max) * .55 / d + 1)) * d : raw;
   const hover = useRef(0);
   const highlightTop = (k: number | null) => {
     const li = top();
@@ -605,7 +695,7 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
       }
       if (p.scrolling) {
         const raw = p.o0! + (p.y - cy) * scale;
-        S.offset = rubber(raw, S.max, L.laid.view);
+        S.offset = rubberBand(raw, S.max, L.laid.view);
         p.pts!.push([probeNow(), cy]); if (p.pts!.length > 8) p.pts!.shift();
         applyScroll(L);
         return;
@@ -665,7 +755,7 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
   const enabled = (k: number) => !!navList?.laid.rows[k] && !navList.laid.rows[k].item.part.props.disabled;
   const edgeRow = (from: 'first' | 'last') => { const n = navList?.laid.rows.length ?? 0; for (let i = 0; i < n; i++) { const k = from === 'first' ? i : n - 1 - i; if (enabled(k)) return k; } return null; };
   const {context} = useFloating({open: !closing});
-  const listNav = useListNavigation(context, {listRef: navRows, activeIndex: active, onNavigate: (i) => { if (i !== null) { keyed.current = true; setActive(i); } }, loop: true,
+  const listNav = useListNavigation(context, {listRef: navRows, activeIndex: active, onNavigate: (i) => { if (i !== null && !pressed.current) { keyed.current = true; setActive(i); } }, loop: true,
     focusItemOnOpen: false, focusItemOnHover: false, openOnArrowKeyDown: false, scrollItemIntoView: false, disabledIndices: (i) => !enabled(i)});
   const typeahead = useTypeahead(context, {listRef: navLabels, activeIndex: active, onMatch: (i) => { keyed.current = true; setActive(i); }});
   const {getFloatingProps, getItemProps} = useInteractions([listNav, typeahead]);
@@ -683,12 +773,12 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
   useLayoutEffect(() => { const w = keyOpen.current; if (!w) return; keyOpen.current = null; keyed.current = true; setActive(edgeRow(w)); }, []);
   const shownTop = useRef(navTop);
   useLayoutEffect(() => {
-    if (shownTop.current === navTop) return;
-    shownTop.current = navTop;
-    const p = pending.current; pending.current = null;
-    setActive(p === 'first' ? edgeRow('first') : p);
-  }, [navTop]);
-  useLayoutEffect(() => {
+    if (shownTop.current !== navTop) {
+      shownTop.current = navTop;
+      const p = pending.current; pending.current = null;
+      const next = p === 'first' ? edgeRow('first') : p;
+      if (next !== active) { setActive(next); return; }
+    }
     if (active === null || !keyed.current || closing) return;
     const L = lists.current[navTop]; if (!L?.laid.rows[active]) return;
     highlight(navTop, active);
@@ -728,7 +818,7 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
         </span>
       </span>}
       <span ref={panelRef} style={{display: 'contents'}}>
-      <Glass role="menu" radius={32} interactive flex="menu" motion={panelMotion} style={{position: 'absolute', left: x, top: y, width: W, height: laid.view, fontSize: 17, lineHeight: `${61 / 3}px`, userSelect: 'none', pointerEvents: closing ? 'none' : undefined}}
+      <Glass role="menu" radius={RADIUS} tracksLuma={false} interactive flex="menu" motion={panelMotion} style={{position: 'absolute', left: x, top: y, width: W, height: laid.view, fontSize: FONT, lineHeight: `${LINE}px`, userSelect: 'none', pointerEvents: closing ? 'none' : undefined}}
         {...handlers}>
         { }
         <div ref={contentRef} style={{position: 'absolute', inset: 0}}>
@@ -747,66 +837,77 @@ function Panel({sections, x, y, up, reversed, align, bounds, scrollBy, dpr, clos
 }
 
 function Scrolled({scroll, height, children}: {scroll: Scroll; height: number; children: ReactNode}) {
+  const {W} = useMetrics();
   return <div data-lg-viewport="" style={{position: 'absolute', inset: 0, overflow: 'hidden'}}>
     <div ref={(el) => { scroll.el = el; }} data-lg-exact="" style={{position: 'absolute', left: 0, top: 0, width: W, height, translate: `0 ${-scroll.offset}px`}}>{children}</div>
   </div>;
 }
 function Indicator({scroll}: {scroll: Scroll}) {
-  return scroll.max > 0 ? <div ref={(el) => { scroll.bar = el; }} style={{position: 'absolute', left: W - 6, top: 33, width: 3, height: 0, borderRadius: 1.5, background: 'var(--lg-menu-indicator)', opacity: 0}} /> : null;
+  const {W, IND_INSET} = useMetrics();
+  return scroll.max > 0 ? <div ref={(el) => { scroll.bar = el; }} style={{position: 'absolute', left: W - 6, top: IND_INSET, width: 3, height: 0, borderRadius: 1.5, background: 'var(--lg-menu-indicator)', opacity: 0}} /> : null;
 }
 
 type RowNav = (k: number) => Record<string, unknown>;
 function ListContent({laid, lead, checks, sel, snap, dpr, nav}: {laid: Laid; lead: number; checks: boolean; sel?: Sel; dpr: number; snap: (ry: number) => (v: number, axis: 0 | 1) => number; nav?: RowNav}) {
+  const {W, ROW, PAD, INSET, HEADER_TOP, HEADER_FONT, HEADER_LINE} = useMetrics();
   return <>
     {sel && sel.hot !== null && (
-      <span ref={(el) => { sel.el = el; if (el) { el.style.top = `${sel.y.value}px`; (el.querySelector('[data-lg-highlight]') as HTMLElement | null)?.style.setProperty('opacity', String(Math.max(0, Math.min(1, sel.color.value * sel.root.value)))); } }} style={{position: 'absolute', left: 10}}>
-        <Vibrant tone="menu-highlight" style={{display: 'block', width: W - 20, height: ROW}}>
+      <span ref={(el) => { sel.el = el; if (el) { el.style.top = `${sel.y.value}px`; (el.querySelector('[data-lg-highlight]') as HTMLElement | null)?.style.setProperty('opacity', String(Math.max(0, Math.min(1, sel.color.value * sel.root.value)))); } }} style={{position: 'absolute', left: PAD}}>
+        <Vibrant tone="menu-highlight" style={{display: 'block', width: W - 2 * PAD, height: ROW}}>
           <HighlightShape dpr={dpr} opacity={0} />
         </Vibrant>
       </span>
     )}
     {laid.headers.map(({title, y: hy}) => (
-      <span key={`h${hy}`} style={{position: 'absolute', left: lead, top: hy + 12, width: W - lead - INSET, fontSize: 13, fontWeight: 500, lineHeight: `${47 / 3}px`, whiteSpace: 'nowrap', color: 'var(--lg-menu-header)'}}>{title}</span>
+      <span key={`h${hy}`} style={{position: 'absolute', left: lead, top: hy + HEADER_TOP, width: W - lead - INSET, fontSize: HEADER_FONT, fontWeight: 500, lineHeight: `${HEADER_LINE}px`, whiteSpace: 'nowrap', color: 'var(--lg-menu-header)'}}>{title}</span>
     ))}
     { }
     {laid.separators.map((sy) => <Separator key={`s${sy}`} y={sy} />)}
-    {laid.rows.map(({item, y: ry}, k) => <Row key={k} index={k} item={item.part.props} submenu={!!item.sub} y={ry} lead={lead} checks={checks} snap={snap(ry)} nav={nav?.(k)} />)}
+    {laid.rows.map(({item, y: ry, sectionIcon}, k) => <Row key={k} index={k} item={item.part.props} submenu={!!item.sub} sectionIcon={sectionIcon} y={ry} lead={lead} checks={checks} snap={snap(ry)} nav={nav?.(k)} />)}
   </>;
 }
-const Separator = ({y}: {y: number}) => <div style={{position: 'absolute', left: 24, top: Math.floor(y), translate: `0 ${y - Math.floor(y)}px`, width: W - 48, height: 1, background: 'var(--lg-menu-separator)'}} />;
+function Separator({y}: {y: number}) {
+  const {W, SEP} = useMetrics();
+  return <div style={{position: 'absolute', left: SEP, top: Math.floor(y), translate: `0 ${y - Math.floor(y)}px`, width: W - 2 * SEP, height: 1, background: 'var(--lg-menu-separator)'}} />;
+}
 
 function SubList({list: L, sel, dpr, snap, closing, handlers, nav}: {list: List; sel?: Sel; dpr: number; snap: (ry: number) => (v: number, axis: 0 | 1) => number; closing: boolean;
   handlers: Record<string, (e: React.PointerEvent) => void>; nav?: RowNav}) {
+  const parentM = useMetrics(), M = L.metrics ?? parentM;
+  const {W, ROW, PAD, INSET, CHECK, ICON, ICON_X, TITLE_TOP, SUB_TITLE, RADIUS, FONT, LINE, CHEVRON} = M;
   const t = L.title!, checks = L.sections.some((s) => s.items.some((i) => i.part.props.checked !== undefined)), lead = INSET + (checks ? CHECK : 0);
-  const tLead = L.titleLead ?? lead, titleX = tLead + (t.icon ? ICON : 0), symbol = typeof t.icon === 'string' ? t.icon : null, entry = useIcon(symbol ?? '', 17, 'menu'), bold = useIcon(symbol ?? '', 17, 'menutitle');
+  const tLead = L.titleLead ?? lead, titleX = tLead + (t.icon ? ICON : 0), symbol = typeof t.icon === 'string' ? t.icon : null, entry = useIcon(symbol ?? '', FONT, 'menu'), bold = useIcon(symbol ?? '', FONT, 'menutitle');
   const right = useIcon('chevron.right', 17, 'menuchevron'), parts = (L.parts ??= {});
   const ts = snap(PAD), cx = ICON_X + (tLead > INSET ? CHECK : 0), phase = (v: number) => { const d = v * dpr; return d - Math.floor(d + 1e-6); };
   const iconAt = (e: {frame: [number, number]; center?: number}) => ({position: 'absolute' as const, left: ts(cx - e.frame[0] / 2, 0), top: ts(ROW / 2 - (e.center ?? 0), 1)});
   return (
+    <MetricsCtx.Provider value={M}>
     <GlassContainer spacing={0} animation={null} live={L.live}>
     <span ref={(el) => { L.el = el?.firstElementChild as HTMLElement | null; }} style={{display: 'contents'}}>
-    <Glass role="menu" aria-label={typeof t.children === 'string' ? t.children : undefined} radius={32} interactive flex="menu" motion={L.motion} data-lg-clip="" data-lg-phase={`${phase(L.frame.x)} ${phase(L.frame.y)}`}
-      style={{position: 'absolute', left: L.frame.x, top: L.frame.y, width: W, height: L.laid.view, fontSize: 17, lineHeight: `${61 / 3}px`, userSelect: 'none', pointerEvents: closing || L.leaving ? 'none' : undefined}} {...handlers}>
+    <Glass role="menu" aria-label={typeof t.children === 'string' ? t.children : undefined} radius={RADIUS} tracksLuma={false} interactive flex="menu" motion={L.motion} data-lg-clip="" data-lg-phase={`${phase(L.frame.x)} ${phase(L.frame.y)}`}
+      style={{position: 'absolute', left: L.frame.x, top: L.frame.y, width: W, height: L.laid.view, fontSize: FONT, lineHeight: `${LINE}px`, userSelect: 'none', pointerEvents: closing || L.leaving ? 'none' : undefined}} {...handlers}>
       <div ref={(el) => { L.content = el; }} style={{position: 'absolute', inset: 0}}>
         <Scrolled scroll={L.scroll!} height={L.laid.height}>
+        {!L.cascaded && <>
         { }
-        <span style={{position: 'absolute', left: 10, top: PAD}}>
-          <Vibrant tone="menu-highlight" style={{display: 'block', width: W - 20, height: ROW}}>
+        <span style={{position: 'absolute', left: PAD, top: PAD}}>
+          <Vibrant tone="menu-highlight" style={{display: 'block', width: W - 2 * PAD, height: ROW}}>
             <HighlightShape dpr={dpr} opacity={1} shape={(el) => { parts.hl = el; }} />
           </Vibrant>
         </span>
         <div style={{position: 'absolute', left: 0, top: PAD, width: W, height: ROW, color: 'var(--lg-menu-label)'}}>
           {symbol && entry ? <>
-            <span ref={(el) => { parts.icon = el; }} style={{opacity: 0}}><NamedIcon name={symbol} size={17} variant="menu" style={iconAt(entry)} /></span>
-            <span ref={(el) => { parts.boldIcon = el; }}><NamedIcon name={symbol} size={17} variant={bold ? 'menutitle' : 'menu'} style={iconAt(bold ?? entry)} /></span>
+            <span ref={(el) => { parts.icon = el; }} style={{opacity: 0}}><NamedIcon name={symbol} size={FONT} variant="menu" style={iconAt(entry)} /></span>
+            <span ref={(el) => { parts.boldIcon = el; }}><NamedIcon name={symbol} size={FONT} variant={bold ? 'menutitle' : 'menu'} style={iconAt(bold ?? entry)} /></span>
           </> : t.icon && !symbol ? <span style={{position: 'absolute', left: cx, top: ROW / 2, translate: '-50% -50%', display: 'flex'}}>{t.icon}</span> : null}
           <span ref={(el) => { parts.regular = el; }} style={{position: 'absolute', left: titleX, top: TITLE_TOP, width: W - titleX - INSET - 20, whiteSpace: 'nowrap', opacity: 0, transformOrigin: 'left'}}>{t.children}</span>
           <span ref={(el) => { parts.bold = el; }} style={{position: 'absolute', left: titleX, top: TITLE_TOP, width: W - titleX - INSET - 20, whiteSpace: 'nowrap', fontWeight: 600, transformOrigin: 'left'}}>{t.children}</span>
           { }
-          {right ? <span ref={(el) => { parts.right = el; }} data-lg-rotate="90"><NamedIcon name="chevron.right" size={17} variant="menuchevron" style={{position: 'absolute', left: ts(CHEVRON_X - right.frame[0] / 2, 0), top: ts(ROW / 2 - (right.center ?? 0), 1), color: 'var(--lg-label)'}} /></span>
+          {right ? <span ref={(el) => { parts.right = el; }} data-lg-rotate="90"><NamedIcon name="chevron.right" size={17} variant="menuchevron" style={{position: 'absolute', left: ts(W - CHEVRON - right.frame[0] / 2, 0), top: ts(ROW / 2 - (right.center ?? 0), 1), color: 'var(--lg-label)'}} /></span>
             : <Chevron svgRef={(el) => { parts.svg = el; }} />}
         </div>
         <Separator y={SUB_TITLE} />
+        </>}
         <ListContent laid={L.laid} lead={lead} checks={checks} sel={sel} dpr={dpr} snap={snap} nav={nav} />
         </Scrolled>
       </div>
@@ -814,32 +915,35 @@ function SubList({list: L, sel, dpr, snap, closing, handlers, nav}: {list: List;
     </Glass>
     </span>
     </GlassContainer>
+    </MetricsCtx.Provider>
   );
 }
 
-const CHEVRON_X = W - 31;
 function Chevron({svgRef}: {svgRef?: (el: SVGSVGElement | null) => void}) {
+  const {W, ROW, CHEVRON} = useMetrics();
   return (
-    <svg ref={svgRef} width={28 / 3} height={38 / 3} viewBox={`0 0 ${28 / 3} ${38 / 3}`} style={{position: 'absolute', left: CHEVRON_X - 14 / 3, top: ROW / 2 - 19 / 3, color: 'var(--lg-label)', overflow: 'visible'}}>
+    <svg ref={svgRef} width={28 / 3} height={38 / 3} viewBox={`0 0 ${28 / 3} ${38 / 3}`} style={{position: 'absolute', left: W - CHEVRON - 14 / 3, top: ROW / 2 - 19 / 3, color: 'var(--lg-label)', overflow: 'visible'}}>
       <MaterialInk glyph="forward" to={fallbackInk('chevron.right', 17, 'menuchevron')} />
     </svg>
   );
 }
 
-function Row({index, item, submenu, y, lead, checks, snap, nav}: {index: number; item: MenuItemProps; submenu: boolean; y: number; lead: number; checks: boolean; snap: (v: number, axis: 0 | 1) => number; nav?: Record<string, unknown>}) {
-  const {icon, children, destructive, disabled, checked} = item, symbol = typeof icon === 'string' ? icon : null, entry = useIcon(symbol ?? '', 17, 'menu');
-  const check = useIcon('checkmark', 17, 'menucheck'), chevron = useIcon('chevron.right', 17, 'menuchevron'), cx = ICON_X + (checks ? CHECK : 0), titleX = lead + (icon ? ICON : 0);
+function Row({index, item, submenu, sectionIcon, y, lead, checks, snap, nav}: {index: number; item: MenuItemProps; submenu: boolean; sectionIcon: boolean; y: number; lead: number; checks: boolean; snap: (v: number, axis: 0 | 1) => number; nav?: Record<string, unknown>}) {
+  const {W, ROW, INSET, CHECK, CHECK_FONT, ICON, ICON_X, SECTION_ICON, TITLE_TOP, FONT, CHECK_X, CHEVRON} = useMetrics();
+  const {icon, children, destructive, disabled, checked} = item, symbol = typeof icon === 'string' ? icon : null, entry = useIcon(symbol ?? '', FONT, 'menu');
+  const check = useIcon('checkmark', CHECK_FONT, 'menucheck'), chevron = useIcon('chevron.right', 17, 'menuchevron'), cx = ICON_X + (checks ? CHECK : 0);
+  const titleX = lead + (icon || (SECTION_ICON && sectionIcon) ? ICON : 0);
   const content = (
     <>
-      {checked && (check ? <NamedIcon name="checkmark" size={17} variant="menucheck" style={{position: 'absolute', left: snap(21, 0), top: snap(ROW / 2 - (check.center ?? 0), 1)}} />
-        : <NamedIcon name="checkmark" size={17} variant="menucheck" style={{position: 'absolute', left: 21, top: ROW / 2 - 6.167}} />)}
-      {symbol && entry ? <NamedIcon name={symbol} size={17} variant="menu" style={{position: 'absolute', left: snap(cx - entry.frame[0] / 2, 0), top: snap(ROW / 2 - (entry.center ?? 0), 1)}} />
+      {checked && (check ? <NamedIcon name="checkmark" size={CHECK_FONT} variant="menucheck" style={{position: 'absolute', left: snap(CHECK_X, 0), top: snap(ROW / 2 - (check.center ?? 0), 1)}} />
+        : <NamedIcon name="checkmark" size={CHECK_FONT} variant="menucheck" style={{position: 'absolute', left: CHECK_X, top: ROW / 2 - (CHECK_FONT === 15 ? 5.5 : 6.167)}} />)}
+      {symbol && entry ? <NamedIcon name={symbol} size={FONT} variant="menu" style={{position: 'absolute', left: snap(cx - entry.frame[0] / 2, 0), top: snap(ROW / 2 - (entry.center ?? 0), 1)}} />
         : icon && !symbol ? <span style={{position: 'absolute', left: cx, top: ROW / 2, translate: '-50% -50%', display: 'flex'}}>{icon}</span> : null}
       <span style={{position: 'absolute', left: titleX, top: TITLE_TOP, width: W - titleX - INSET - (submenu ? 20 : 0), whiteSpace: 'nowrap'}}>{children}</span>
     </>
   );
   const tone = disabled ? 'secondary-label' : destructive ? 'red' : null;
-  const chev = submenu && (chevron ? <NamedIcon name="chevron.right" size={17} variant="menuchevron" style={{position: 'absolute', left: snap(CHEVRON_X - chevron.frame[0] / 2, 0), top: snap(ROW / 2 - (chevron.center ?? 0), 1), color: 'var(--lg-label)'}} /> : <Chevron />);
+  const chev = submenu && (chevron ? <NamedIcon name="chevron.right" size={17} variant="menuchevron" style={{position: 'absolute', left: snap(W - CHEVRON - chevron.frame[0] / 2, 0), top: snap(ROW / 2 - (chevron.center ?? 0), 1), color: 'var(--lg-label)'}} /> : <Chevron />);
   return (
     <div role={checked !== undefined ? 'menuitemcheckbox' : 'menuitem'} aria-checked={checked} data-menu-row={index} aria-haspopup={submenu ? 'menu' : undefined} aria-disabled={disabled || undefined} {...nav}
       style={{position: 'absolute', left: 0, top: y, width: W, height: ROW, color: 'var(--lg-menu-label)'}}>

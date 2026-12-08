@@ -4,7 +4,7 @@ export type {LabelLevel, SystemColor} from './platform/types.ts';
 export type GlassScheme = 'light' | 'dark';
 
 /** A label level ('label', 'secondary-label', ...) or a system colour, for `<Vibrant tone>`. */
-export type Tone = LabelLevel | SystemColor | 'menu-highlight' | 'tab-label' | 'alert-preferred' | 'popover-shadow' | 'notification-date';
+export type Tone = LabelLevel | SystemColor | 'menu-highlight' | 'tab-label' | 'alert-preferred' | 'popover-shadow' | 'sheet-shadow' | 'notification-date';
 
 const isLevel = (t: string): t is LabelLevel => t in IOS26_5.palette.labels;
 
@@ -13,7 +13,7 @@ export function toneCSS(tone: Tone, scheme: GlassScheme, opaque = false, p: Plat
   if (tone === 'tab-label') return scheme === 'dark' ? 'rgb(255 255 255)' : 'rgb(0 0 0)';
   if (tone === 'notification-date') return 'rgb(255 255 255)';
   if (tone === 'alert-preferred') return opaque ? 'rgb(255 255 255)' : `rgb(${p.palette.systemColors.blue[scheme].join(' ')})`;
-  if (tone === 'popover-shadow') return opaque ? 'rgb(0 0 0)' : 'rgb(0 0 0 / .2)';
+  if (tone === 'popover-shadow' || tone === 'sheet-shadow') return opaque ? 'rgb(0 0 0)' : 'rgb(0 0 0 / .2)';
   if (isLevel(tone)) {
     const v = scheme === 'dark' ? 255 : 0;
     return `rgb(${v} ${v} ${v} / ${opaque ? 1 : p.palette.labels[tone][scheme]})`;
@@ -33,7 +33,7 @@ export function paletteVars(scheme: GlassScheme, p: Platform = IOS26_5): Record<
 export function toneMatrix(tone: Tone, scheme: GlassScheme, system: GlassScheme = scheme, p: Platform = IOS26_5): Float32Array {
   const P = p.palette, POPOVER_SHADOW = P.vibrancy['popover-shadow'], NOTIFICATION_DATE = P.vibrancy['notification-date'];
   const TAB_LABEL = P.vibrancy['tab-label'], ALERT_PREFERRED = P.vibrancy['alert-preferred'], MENU_HIGHLIGHT = P.vibrancy['menu-highlight'];
-  if (tone === 'popover-shadow') return new Float32Array(Array.from({length: 20}, (_, i) => POPOVER_SHADOW[(i % 4) * 5 + Math.floor(i / 4)]));
+  if (tone === 'popover-shadow' || tone === 'sheet-shadow') { const m = tone === 'sheet-shadow' ? P.vibrancy['sheet-shadow'] : POPOVER_SHADOW; return new Float32Array(Array.from({length: 20}, (_, i) => m[(i % 4) * 5 + Math.floor(i / 4)])); }
   if (tone === 'notification-date') return new Float32Array(Array.from({length: 20}, (_, i) => NOTIFICATION_DATE[(i % 4) * 5 + Math.floor(i / 4)]));
   if (tone === 'menu-highlight' || tone === 'tab-label' || tone === 'alert-preferred') { const m = (tone === 'tab-label' ? TAB_LABEL : tone === 'alert-preferred' ? ALERT_PREFERRED : MENU_HIGHLIGHT)[scheme]; return new Float32Array(Array.from({length: 20}, (_, i) => m[(i % 4) * 5 + Math.floor(i / 4)])); }
   let k: number, off: number[], alpha: number;

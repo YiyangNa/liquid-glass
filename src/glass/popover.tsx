@@ -1,10 +1,11 @@
-import {useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode} from 'react';
 import {Dialog} from '@base-ui/react/dialog';
-import {Glass, GlassLayer, useGlassPage, useGlassScheme, Vibrant} from './react';
+import {Glass, GlassLayer, useGlassDpr, useGlassIdiom, useGlassPage, useGlassScheme, useGlassSizeClass, useRootResize, Vibrant, useSafeArea} from './react';
 import {popoverShadowURL} from './popoverShadow';
 import {addTicker, commit, frameNow, present} from './frame';
 import {layoutBox} from './renderer';
 import {ALERT_INK, capsuleFill, lineCount, useActionPress, type AlertAction} from './alert';
+import {Sheet} from './sheet';
 
 export const POPOVER = {radius: 34, arrow: 13, width: 240};
 const K = [37.00876055902999, 29.52583609814208, 21.47078895625375, 2.546987186798539, 12.676010105275395, 5.748024905508571, 51.9746094808058].map((v) => v / 34);
@@ -73,23 +74,41 @@ function smallNoArrow(W: number, H: number): Cmd[] {
 
 const DIRS: Record<number, 'up' | 'down' | 'left' | 'right'> = {1: 'up', 2: 'down', 4: 'left', 8: 'right'};
 const roundAway = (x: number) => Math.sign(x) * Math.floor(Math.abs(x) + .5);
-export function placePopover(source: {x: number; y: number; w: number; h: number}, content: [number, number], safe: [number, number, number, number], permitted = 15) {
-  const [sx, sy, sw, sh] = [source.x, source.y, source.w, source.h], [cw, ch] = content, margin = 10;
-  const [ax, ay, aw, ah] = [safe[0] + margin, safe[1] + margin, safe[2] - 2 * margin, safe[3] - 2 * margin], A = POPOVER.arrow;
+export function placePopover(
+  source: {x: number; y: number; w: number; h: number},
+  content: [number, number],
+  safe: [number, number, number, number],
+  permitted = 15,
+  options?: {canOverlap?: boolean; margins?: [number, number, number, number]},
+) {
+  const [sx, sy, sw, sh] = [source.x, source.y, source.w, source.h], [cw, ch] = content;
+  const [mt, mr, mb, ml] = options?.margins ?? [10, 10, 10, 10], canOverlap = options?.canOverlap ?? true;
+  const [ax, ay, aw, ah] = [safe[0] + ml, safe[1] + mt, Math.max(0, safe[2] - ml - mr), Math.max(0, safe[3] - mt - mb)], A = POPOVER.arrow;
+  const mx = sx + sw / 2, my = sy + sh / 2;
   const vx = sx + Math.floor(sw / 2) - Math.floor(cw / 2), hy = sy + Math.floor(sh / 2) - Math.floor(ch / 2);
   const candidates: Record<number, number[]> = {1: [vx, sy + sh, cw, ch + A], 2: [vx, sy - ch - A, cw, ch + A], 4: [sx + sw, hy, cw + A, ch], 8: [sx - cw - A, hy, cw + A, ch]};
-  let best: {d: number; c: number[]} | null = null, bestArea = -1;
+  const regions: Record<number, number[]> = canOverlap
+    ? {1: [ax, ay, aw, ah], 2: [ax, ay, aw, ah], 4: [ax, ay, aw, ah], 8: [ax, ay, aw, ah]}
+    : {
+      2: [ax, ay, aw, Math.max(0, sy - ay)],
+      4: [mx, ay, Math.max(0, ax + aw - mx), ah],
+      1: [ax, sy + sh, aw, Math.max(0, ay + ah - (sy + sh))],
+      8: [ax, ay, Math.max(0, mx - ax), ah],
+    };
+  let best: {d: number; c: number[]; r: number[]} | null = null, bestArea = canOverlap ? -1 : 0;
   for (const d of [2, 4, 1, 8]) {
     if (!(permitted & d)) continue;
-    const c = candidates[d], x = Math.max(c[0], ax), y = Math.max(c[1], ay), area = Math.max(0, Math.min(c[0] + c[2], ax + aw) - x) * Math.max(0, Math.min(c[1] + c[3], ay + ah) - y);
-    if (roundAway(area) > roundAway(bestArea)) { bestArea = area; best = {d, c}; }
+    const c = candidates[d], r = regions[d];
+    const x = Math.max(c[0], r[0]), y = Math.max(c[1], r[1]);
+    const area = Math.max(0, Math.min(c[0] + c[2], r[0] + r[2]) - x) * Math.max(0, Math.min(c[1] + c[3], r[1] + r[3]) - y);
+    if (roundAway(area) > roundAway(bestArea)) { bestArea = area; best = {d, c, r}; }
   }
   if (!best) {
     const w = Math.min(cw, aw), h = Math.min(ch, ah);
-    return {direction: 'none' as 'up' | 'down' | 'left' | 'right' | 'none', x: roundAway(Math.max(ax, Math.min(ax + aw - w, Math.floor(sx + sw / 2 - w / 2)))), y: roundAway(Math.max(ay, Math.min(ay + ah - h, Math.floor(sy + sh / 2 - h / 2)))), w, h, offset: 0};
+    return {direction: 'none' as 'up' | 'down' | 'left' | 'right' | 'none', x: roundAway(Math.max(ax, Math.min(ax + aw - w, Math.floor(mx - w / 2)))), y: roundAway(Math.max(ay, Math.min(ay + ah - h, Math.floor(my - h / 2)))), w, h, offset: 0};
   }
-  const c = best.c, w = Math.min(c[2], aw), h = Math.min(c[3], ah), x = Math.max(ax, Math.min(ax + aw - w, c[0])), y = Math.max(ay, Math.min(ay + ah - h, c[1]));
-  return {direction: DIRS[best.d], x: roundAway(x), y: roundAway(y), w, h, offset: roundAway(best.d < 4 ? sx + sw / 2 - (x + w / 2) : sy + sh / 2 - (y + h / 2))};
+  const {c, r} = best, w = Math.min(c[2], r[2]), h = Math.min(c[3], r[3]), x = Math.max(r[0], Math.min(r[0] + r[2] - w, c[0])), y = Math.max(r[1], Math.min(r[1] + r[3] - h, c[1]));
+  return {direction: DIRS[best.d], x: roundAway(x), y: roundAway(y), w, h, offset: roundAway(best.d < 4 ? mx - (x + w / 2) : my - (y + h / 2))};
 }
 
 /** Props of `ConfirmationDialog`. */
@@ -112,7 +131,7 @@ export interface ConfirmationDialogProps {
   safeArea?: [number, number, number, number];
 }
 
-const W = POPOVER.width, PAD = 30, INSET = 16, ROW = 48, GAP = 8;
+const WIDTH = {phone: POPOVER.width, pad: 288}, PAD = 30, INSET = 16, ROW = 48, GAP = 8;
 const PRESENT = {k: 331.90069292204754, c: 29.149026979994403, d: .4937}, DISMISS = {k: 283.97349037964307, c: 28.647572099519508, d: .51566}, FROM_H = 100, FROM_S = .01;
 const springQ = ({k, c}: {k: number; c: number}, t: number) => {
   if (t <= 0) return 0;
@@ -124,12 +143,14 @@ const anchorOf = (d: Dir, o: number, w: number, h: number): [number, number] =>
   d === 'up' ? [.5 + o / w, 0] : d === 'down' ? [.5 + o / w, 1] : d === 'left' ? [0, .5 + o / h] : d === 'right' ? [1, .5 + o / h] : [.5, .5];
 
 /** A list of actions in a glass popover, presented from an element. */
-export function ConfirmationDialog({open, onOpenChange, title, titleVisible = false, message, actions, anchor, safeArea = [62, 0, 34, 0]}: ConfirmationDialogProps) {
-  const page = useGlassPage(), scheme = useGlassScheme(), ink = ALERT_INK[scheme];
+export function ConfirmationDialog({open, onOpenChange, title, titleVisible = false, message, actions, anchor, safeArea: safeAreaGiven}: ConfirmationDialogProps) {
+  const safeArea = useSafeArea(safeAreaGiven), W = WIDTH[useGlassIdiom()];
+  const page = useGlassPage(), scheme = useGlassScheme(), dpr = useGlassDpr(), ink = ALERT_INK[scheme];
   const [shown, setShown] = useState(false), [, poke] = useState(0), [q, setQ] = useState(0);
   const box = useRef<HTMLDivElement | null>(null);
   const st = useRef({at: 0, closing: false, off: () => {}, chosen: null as AlertAction | null, geo: null as null | {w: number; h: number; open: [number, number]; close: [number, number]}}).current;
   useEffect(() => { poke((n) => n + 1); }, []);
+  useRootResize(shown, () => poke((n) => n + 1));
   useEffect(() => () => st.off(), [st]);
 
   const run = () => {
@@ -232,13 +253,178 @@ export function ConfirmationDialog({open, onOpenChange, title, titleVisible = fa
                     <div key={i} data-lg-alert-action={i} data-lg-ring="" role="button" aria-disabled={a.disabled || undefined} tabIndex={a.disabled ? -1 : 0}
                       onKeyDown={(e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); choose(i); } }}
                       style={{position: 'absolute', left: INSET, top: INSET + k * (ROW + GAP), width: bw, height: ROW, '--lg-corner': '8.5px'} as React.CSSProperties}>
-                      <div style={{position: 'absolute', inset: 0, opacity: pressed === i ? .4 : 1, transition: 'opacity .1s ease-in-out', background: ink.fill, ...capsuleFill(bw)}} />
+                      <div style={{position: 'absolute', inset: 0, opacity: pressed === i ? .4 : 1, transition: 'opacity .1s ease-in-out', background: ink.fill, ...capsuleFill(bw, dpr)}} />
                       <div style={{position: 'absolute', left: 8, right: 8, top: 14, height: 20.333, display: 'flex', justifyContent: 'center'}}>
                         <span style={{fontSize: 17, lineHeight: '20.333px', fontWeight: 500, whiteSpace: 'nowrap', color: a.disabled ? ink.off : a.role === 'destructive' ? ink.red : ink.label}}>{a.label}</span>
                       </div>
                     </div>
                   ))}
                 </div>
+              </div>
+            </div>
+          </Glass>
+        </Dialog.Popup>
+      </div>
+    );
+  }
+}
+
+/** Which edge of the popover carries the arrow (`'top'` places the popover below its anchor). */
+export type PopoverArrowEdge = 'top' | 'bottom' | 'leading' | 'trailing';
+/** What it becomes at compact width: `'automatic'` and `'sheet'` a large sheet (`'sheet'` at any width), `'popover'` stays a popover. */
+export type PopoverCompactAdaptation = 'automatic' | 'popover' | 'sheet';
+
+/** Props of `Popover`. */
+export interface PopoverProps {
+  /** Shown. */
+  open: boolean;
+  /** Called when it opens or closes (tap outside or Escape). */
+  onOpenChange?: (open: boolean) => void;
+  /** The element it is presented from: a ref, an element, or a getter. */
+  anchor: {current: HTMLElement | null} | HTMLElement | null | (() => HTMLElement | null);
+  /** Where on `anchor` the arrow attaches: `'bounds'` (full rect, default) or a unit point `[x, y]` in `0..1` of it. */
+  attachmentAnchor?: 'bounds' | [number, number];
+  /** Preferred edge of the popover for the arrow (default automatic: tries bottom, leading, top, trailing). */
+  arrowEdge?: PopoverArrowEdge;
+  /** What it becomes at compact width (default `'automatic'`: a large sheet; `'popover'` stays a popover; `'sheet'` a sheet at any width). */
+  compactAdaptation?: PopoverCompactAdaptation;
+  /** Preferred body width in CSS px (otherwise the content's own, minimum 68; where the screen leaves less, the content is clipped). */
+  width?: number;
+  /** Preferred body height in CSS px (otherwise the content's own, minimum 68). */
+  height?: number;
+  /** The screen's safe area in CSS px, [top, right, bottom, left]. */
+  safeArea?: [number, number, number, number];
+  /** Accessible label for the popover dialog. */
+  'aria-label'?: string;
+  /** Additional styles applied to the content body container. */
+  style?: CSSProperties;
+  /** Popover content. */
+  children?: ReactNode;
+}
+
+const EDGE_BIT: Record<PopoverArrowEdge, number> = {top: 1, bottom: 2, leading: 4, trailing: 8};
+const PAD_MARGINS: [number, number, number, number] = [30, 19, 10, 19];
+const PHONE_MARGINS: [number, number, number, number] = [10, 10, 10, 10];
+const MIN_BODY = 68;
+
+/** Any content in a glass popover with an arrow, presented from an element. At compact width it becomes a large `<Sheet>` unless
+ *  `compactAdaptation="popover"`. */
+export function Popover({open, onOpenChange, anchor, attachmentAnchor = 'bounds', arrowEdge, compactAdaptation = 'automatic', width, height, safeArea: safeAreaGiven, 'aria-label': ariaLabel = 'Popover', style, children}: PopoverProps) {
+  const safeArea = useSafeArea(safeAreaGiven), idiom = useGlassIdiom(), sizeClass = useGlassSizeClass();
+  const adaptsToSheet = compactAdaptation === 'sheet' || (compactAdaptation === 'automatic' && sizeClass === 'compact');
+  const page = useGlassPage();
+  const [shown, setShown] = useState(false), [, poke] = useState(0), [q, setQ] = useState(0);
+  const [measured, setMeasured] = useState<[number, number] | null>(null);
+  const box = useRef<HTMLDivElement | null>(null), [probeEl, setProbeEl] = useState<HTMLDivElement | null>(null);
+  const st = useRef({at: 0, closing: false, off: () => {}, geo: null as null | {w: number; h: number; startH: number; open: [number, number]; close: [number, number]}}).current;
+
+  useEffect(() => { poke((n) => n + 1); }, []);
+  useRootResize(shown && !adaptsToSheet, () => poke((n) => n + 1));
+  useEffect(() => () => st.off(), [st]);
+
+  useLayoutEffect(() => {
+    if (adaptsToSheet || !shown || !probeEl || (width != null && height != null)) return;
+    const read = () => {
+      const w = Math.ceil(probeEl.offsetWidth * 2) / 2, h = Math.ceil(probeEl.offsetHeight * 2) / 2;
+      if (w > 0 && h > 0) setMeasured((p) => (p && p[0] === w && p[1] === h ? p : [w, h]));
+    };
+    read();
+    const ro = new ResizeObserver(read);
+    ro.observe(probeEl);
+    return () => ro.disconnect();
+  }, [adaptsToSheet, shown, probeEl, width, height, children]);
+
+  const run = () => {
+    st.off();
+    st.off = addTicker((now) => {
+      const t = (now - st.at) / 1000, spec = st.closing ? DISMISS : PRESENT, p = springQ(spec, t), v = st.closing ? 1 - p : p, done = t > spec.d + .1;
+      const g = st.geo;
+      if (g) {
+        const s = FROM_S + (1 - FROM_S) * v, [ax, ay] = st.closing ? g.close : g.open, h = g.startH + (g.h - g.startH) * v;
+        const A = [ax * g.w, ay * g.h], C = [g.w / 2, ay * (g.h - h) + h / 2];
+        present(box.current, done ? {} : {opacity: Math.max(0, Math.min(1, v)), scale: [s, s], x: (A[0] - C[0]) * (1 - s), y: (A[1] - C[1]) * (1 - s)});
+      }
+      commit(() => setQ(done ? (st.closing ? 0 : 1) : v));
+      if (done && st.closing) { st.closing = false; commit(() => setShown(false)); }
+      return !done;
+    }, page);
+  };
+
+  useLayoutEffect(() => {
+    if (adaptsToSheet) {
+      st.off(); st.closing = false;
+      if (shown) setShown(false);
+      return;
+    }
+    if (open && (!shown || st.closing)) {
+      if (!shown) setShown(true);
+      st.closing = false; st.at = frameNow(); run();
+    } else if (!open && shown && !st.closing) {
+      st.closing = true; st.at = frameNow(); run();
+    }
+  });
+
+  if (adaptsToSheet) {
+    return (
+      <Sheet open={open} onOpenChange={onOpenChange} detents={['large']} safeArea={safeAreaGiven}>
+        <div style={{position: 'relative', width: '100%', height: '100%', ...style}}>{children}</div>
+      </Sheet>
+    );
+  }
+
+  const root = page(), source = typeof anchor === 'function' ? anchor() : anchor instanceof HTMLElement ? anchor : anchor?.current ?? null;
+  const dismiss = () => onOpenChange?.(false);
+
+  return (
+    <Dialog.Root open={shown && !!root && !!source} modal="trap-focus" disablePointerDismissal onOpenChange={(o, d) => { if (!o && d.reason === 'escape-key') dismiss(); }}>
+      {shown && root && source && <Dialog.Portal container={root}>{renderPopover(root, source)}</Dialog.Portal>}
+    </Dialog.Root>
+  );
+
+  function renderPopover(root: HTMLElement, source: HTMLElement) {
+    const [top0, right0, bottom0, left0] = safeArea;
+    const sw = root.offsetWidth || 834, sh = root.offsetHeight || 1210;
+    const safe: [number, number, number, number] = [left0, top0, sw - left0 - right0, sh - top0 - bottom0];
+    const raw = layoutBox(source, root);
+    const srcBox = attachmentAnchor === 'bounds' ? raw : {x: raw.x + attachmentAnchor[0] * raw.w, y: raw.y + attachmentAnchor[1] * raw.h, w: 0, h: 0};
+    const prefW = Math.max(MIN_BODY, width ?? measured?.[0] ?? 260), prefH = Math.max(MIN_BODY, height ?? measured?.[1] ?? 180);
+    const permitted = arrowEdge ? EDGE_BIT[arrowEdge] : 15;
+    const margins = idiom === 'pad' ? PAD_MARGINS : PHONE_MARGINS;
+    const opts = {canOverlap: false, margins};
+    const at = placePopover(srcBox, [prefW, prefH], safe, permitted, opts);
+    const provSize: [number, number] = sw < 1024 ? [320, 480] : [375, 667];
+    const prov = arrowEdge ? at : placePopover(srcBox, provSize, safe, permitted, opts);
+    const dir = at.direction, vertical = dir === 'up' || dir === 'down', horiz = dir === 'left' || dir === 'right', AR = POPOVER.arrow;
+    const bodyW = at.w - (horiz ? AR : 0), bodyFullH = at.h - (vertical ? AR : 0);
+    const startH = Math.min(FROM_H, at.h);
+    st.geo = {w: at.w, h: at.h, startH, open: anchorOf(prov.direction, prov.offset, at.w, at.h), close: anchorOf(dir, at.offset, at.w, at.h)};
+    const h = startH + (at.h - startH) * q;
+    const ay = (st.closing ? st.geo.close : st.geo.open)[1], oy = ay * (at.h - h);
+    const shape = popoverPath(at.w, h, dir, at.offset);
+    const body = {x: dir === 'left' ? AR : 0, y: dir === 'up' ? AR : 0, h: h - (vertical ? AR : 0)};
+    const shadow = popoverShadowURL();
+    const ready = (width != null && height != null) || measured !== null;
+    return (
+      <div data-lg-popover-root="" style={{position: 'absolute', inset: 0}}>
+        { }
+        <GlassLayer onPointerDown={(e) => { if (e.button === 0 && !st.closing) dismiss(); }} style={{position: 'absolute', inset: 0}} />
+        <Dialog.Popup ref={box} aria-label={ariaLabel} data-lg-group="" data-lg-popup="" data-lg-popover-dir={dir} initialFocus={box}
+          style={{position: 'absolute', left: at.x, top: at.y, width: at.w, height: at.h, opacity: ready ? undefined : 0}}>
+          {(() => {
+            const S = {x: body.x - 150, y: oy + body.y - 150, w: bodyW + 300, h: body.h + 300}, x0 = Math.max(S.x, -at.x), y0 = Math.max(S.y, -at.y);
+            const x1 = Math.min(S.x + S.w, sw - at.x), y1 = Math.min(S.y + S.h, sh - at.y);
+            if (x1 <= x0 || y1 <= y0) return null;
+            return <Vibrant tone="popover-shadow" style={{position: 'absolute', left: x0, top: y0, width: x1 - x0, height: y1 - y0, overflow: 'hidden', color: 'transparent', pointerEvents: 'none'}}>
+              <span style={{position: 'absolute', left: S.x - x0, top: S.y - y0, width: S.w, height: S.h, boxSizing: 'border-box', borderStyle: 'solid', borderWidth: 184,
+                borderImage: `url(${shadow}) 552 fill / 184px stretch`}} />
+            </Vibrant>;
+          })()}
+          <Glass shape={shape} style={{position: 'absolute', left: 0, top: oy, width: at.w, height: h}}>
+            <div data-lg-popover-body="" style={{position: 'absolute', left: body.x, top: body.y, width: bodyW, height: Math.max(0, body.h), overflow: 'hidden'}}>
+              <div style={{position: 'absolute', left: 0, top: 0, width: bodyW, height: bodyFullH, display: 'flex', alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box', ...style}}>
+                { }
+                {width != null && height != null ? children
+                  : <div ref={setProbeEl} style={{flex: 'none', width: width ?? 'max-content', height: height ?? 'max-content'}}>{children}</div>}
               </div>
             </div>
           </Glass>

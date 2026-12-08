@@ -330,6 +330,12 @@ export async function createRegularGlassRenderer(device) {
       lumaRead: device.createBuffer({size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST}), lumaMapping: false, lumaCopied: false};
   }
   const slots = new Map();
+  let sharedSnap = null, sharedTintSnap = null, sharedGlowUnder = null, sharedContentBefore = null, sharedContentAfter = null;
+  const ensureShared = (cur, W, H, texUsage = GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING) => {
+    if (cur && cur.width === W && cur.height === H) return cur;
+    retire(cur);
+    return device.createTexture({size: [W, H], format: 'rgba8unorm', usage: texUsage});
+  };
   const retired = [];
   const retire = (...rs) => { for (const r of rs) if (r) retired.push(r); };
 
@@ -355,7 +361,8 @@ export async function createRegularGlassRenderer(device) {
       for (const r of retired.splice(0)) r.destroy();
     },
     field(id) {
-      return slots.get(id)?.field ?? null;
+      const s = slots.get(id);
+      return s?.alloc ? s.field ?? null : null;
     },
     ready(id, ownTints = 0) {
       const s = slots.get(id);
@@ -381,7 +388,7 @@ export async function createRegularGlassRenderer(device) {
         optionsDistance: materialSize ? null : layoutShortSide, noLuminance, outputs: tracksLuma && !materialSize && materialProgress === 1 && !materialSplit ? outputs : null, platform};
       const pre = regularGlassMaterial({...recipe, sourceSize: [1, 1], sourceUVTransform: [1, 1, 0, 0]});
       const domain = backdropDomain({rect, dpr, target: [W, H], sourceScale: 1 / k, margin: Math.fround(pre.domainMaterial.backdropProviderMargin.value), blur: pre.domainMaterial.backdropBlurContribution});
-      if (!domain) return null;
+      if (!domain) { const off = slots.get(id); if (off) off.alloc = null; return null; }
       const [cx, cy, cw, ch] = domain.candidateBounds, [sx, sy, lw, lh] = domain.sourceBounds;
       const sw = Math.ceil(lw / 64) * 64, sh = Math.ceil(lh / 64) * 64;
       const levels = variant === 'lens' ? 5 : Math.max(1, domain.stableMipLevels);
@@ -393,7 +400,6 @@ export async function createRegularGlassRenderer(device) {
         sourceUVTransform: [a.w / k / sw, a.h / k / sh, (a.x / k - sx) / sw, (a.y / k - sy) / sh]});
       const injected = globalThis.__glassMaterialFields ?? null;
       if (injected) material.uniform = packMaterial(material.fields, {width: a.w, height: a.h, sourceUVTransform: [a.w / k / sw, a.h / k / sh, (a.x / k - sx) / sw, (a.y / k - sy) / sh], sdfUVTransform: [1, 1, 0, 0]}, injected);
-      device.queue.writeBuffer(s.materialU, 0, material.uniform);
       const [c0, c1, c2, c3] = sampleClip ?? [0, 0, W, H];
       device.queue.writeBuffer(s.backdropU, 0, new Float32Array([cx, cy, cw, ch, sx, sy, W, H, c0, c1, c2, c3, k, 0, 0, 0]));
       for (let l = 1; l < levels; l++) device.queue.writeBuffer(s.downsampleU[l - 1], 0, new Float32Array([0, 2 ** (l - 1) / sw, 2 ** (l - 1) / sh, 0, 0, 0, 1, 1]));
@@ -507,15 +513,12 @@ export async function createRegularGlassRenderer(device) {
     /** @param o.tints */
     encodeTints(encoder, {id, target, rect, dpr, scissor, tints}) {
       const s = slots.get(id);
-      if (!s?.sdf) return;
+      if (!s?.sdf || !s.alloc) return;
       const a = s.alloc, [W, H] = [target.width, target.height];
       const x0 = Math.max(a.x, scissor[0], 0), y0 = Math.max(a.y, scissor[1], 0);
       const x1 = Math.min(a.x + a.w, scissor[0] + scissor[2], W), y1 = Math.min(a.y + a.h, scissor[1] + scissor[3], H);
       if (x1 <= x0 || y1 <= y0) return;
-      if (!s.tintSnap || s.tintSnap.width !== W || s.tintSnap.height !== H) {
-        retire(s.tintSnap);
-        s.tintSnap = device.createTexture({size: [W, H], format: 'rgba8unorm', usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING});
-      }
+      sharedTintSnap = ensureShared(sharedTintSnap, W, H);
       if (s.tintGroupKey !== `${a.w}x${a.h}`) {
         retire(s.tintGroup, s.tintPrev);
         s.tintGroup = device.createTexture({size: [a.w, a.h], format: 'rgba8unorm', usage});
@@ -524,7 +527,7 @@ export async function createRegularGlassRenderer(device) {
       }
       const [gx, gy] = s.maskOrigin.map((v) => v & 1);
       const size = [x1 - x0, y1 - y0], at = [Math.max(0, x0 - a.x - gx), Math.max(0, y0 - a.y - gy)];
-      encoder.copyTextureToTexture({texture: target, origin: [x0, y0]}, {texture: s.tintSnap, origin: [x0, y0]}, size);
+      encoder.copyTextureToTexture({texture: target, origin: [x0, y0]}, {texture: sharedTintSnap, origin: [x0, y0]}, size);
       tints.forEach(({matrix, own}, k) => {
         const u = new Float32Array(28);
         u.set(matrix, 0);
@@ -548,7 +551,7 @@ export async function createRegularGlassRenderer(device) {
         p.setScissorRect(...at, ...size);
         p.setPipeline(tintPipe);
         p.setBindGroup(0, device.createBindGroup({layout: tintPipe.getBindGroupLayout(0), entries: [
-          {binding: 0, resource: ownSdf.createView()}, {binding: 1, resource: s.tintPrev.createView()}, {binding: 2, resource: s.tintSnap.createView()}, {binding: 3, resource: {buffer: tintU}},
+          {binding: 0, resource: ownSdf.createView()}, {binding: 1, resource: s.tintPrev.createView()}, {binding: 2, resource: sharedTintSnap.createView()}, {binding: 3, resource: {buffer: tintU}},
           {binding: 4, resource: tintLut.createView()}, {binding: 5, resource: sdfSampler}]}));
         p.draw(3);
         p.end();
@@ -570,15 +573,12 @@ export async function createRegularGlassRenderer(device) {
     /** @param o.element @param o.glow @param o.size @param o.viewRadius @param o.inPlace */
     encodeGlow(encoder, {id, target, element, view, glow, size, viewRadius, scissor, inPlace = false}) {
       const s = slots.get(id);
-      if (!s?.sdf) return;
+      if (!s?.sdf || !s.alloc) return;
       const a = s.alloc, [W, H] = [target.width, target.height], e = view ?? element.rect;
       const x0 = Math.max(e.x - 2, a.x, scissor[0], 0), y0 = Math.max(e.y - 2, a.y, scissor[1], 0);
       const x1 = Math.min(e.x + e.w + 2, a.x + a.w, scissor[0] + scissor[2], W), y1 = Math.min(e.y + e.h + 2, a.y + a.h, scissor[1] + scissor[3], H);
       if (x1 <= x0 || y1 <= y0) return;
-      if (!s.glowUnder || s.glowUnder.width !== W || s.glowUnder.height !== H) {
-        retire(s.glowUnder);
-        s.glowUnder = device.createTexture({size: [W, H], format: 'rgba8unorm', usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING});
-      }
+      sharedGlowUnder = ensureShared(sharedGlowUnder, W, H);
       const side = Math.round(glow.side * 1000) / 1000;
       let image = glowDiscs.get(side);
       if (!image) {
@@ -606,14 +606,14 @@ export async function createRegularGlassRenderer(device) {
       const glowU = uniform(144);
       retire(glowU);
       device.queue.writeBuffer(glowU, 0, u);
-      encoder.copyTextureToTexture({texture: target, origin: [x0, y0]}, {texture: s.glowUnder, origin: [x0, y0]}, [x1 - x0, y1 - y0]);
+      encoder.copyTextureToTexture({texture: target, origin: [x0, y0]}, {texture: sharedGlowUnder, origin: [x0, y0]}, [x1 - x0, y1 - y0]);
       const left = Math.max(x0, near(e.x)) - ox, top = Math.max(y0, near(e.y)) - oy, scissor2 = [left, top, Math.min(x1, near(e.x + e.w)) - ox - left, Math.min(y1, near(e.y + e.h)) - oy - top];
       if (scissor2[2] <= 0 || scissor2[3] <= 0) return;
       const group = encoder.beginRenderPass({colorAttachments: [{view: s.glowGroup.createView(), loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store'}]});
       group.setScissorRect(...scissor2);
       group.setPipeline(glowPipe);
       group.setBindGroup(0, device.createBindGroup({layout: glowPipe.getBindGroupLayout(0), entries: [
-        {binding: 1, resource: s.glowUnder.createView()}, {binding: 2, resource: image.texture.createView()}, {binding: 3, resource: sdfSampler}, {binding: 4, resource: {buffer: glowU}}, {binding: 5, resource: glowNoise.createView()}]}));
+        {binding: 1, resource: sharedGlowUnder.createView()}, {binding: 2, resource: image.texture.createView()}, {binding: 3, resource: sdfSampler}, {binding: 4, resource: {buffer: glowU}}, {binding: 5, resource: glowNoise.createView()}]}));
       group.draw(3);
       if (corners) {
         const mesh = device.createBuffer({size: 256, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
@@ -641,26 +641,23 @@ export async function createRegularGlassRenderer(device) {
     },
     contentBefore(encoder, {id, target, region}) {
       const s = slots.get(id);
-      if (!s?.sdf) return false;
+      if (!s?.sdf || !s.alloc) return false;
       const [W, H] = [target.width, target.height];
-      if (!s.contentBefore || s.contentBefore.width !== W || s.contentBefore.height !== H) {
-        retire(s.contentBefore, s.contentAfter);
-        s.contentBefore = device.createTexture({size: [W, H], format: 'rgba8unorm', usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING});
-        s.contentAfter = device.createTexture({size: [W, H], format: 'rgba8unorm', usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING});
-      }
-      encoder.copyTextureToTexture({texture: target, origin: [region[0], region[1]]}, {texture: s.contentBefore, origin: [region[0], region[1]]}, [region[2], region[3]]);
+      sharedContentBefore = ensureShared(sharedContentBefore, W, H);
+      sharedContentAfter = ensureShared(sharedContentAfter, W, H);
+      encoder.copyTextureToTexture({texture: target, origin: [region[0], region[1]]}, {texture: sharedContentBefore, origin: [region[0], region[1]]}, [region[2], region[3]]);
       return true;
     },
     contentMask(encoder, {id, target, region}) {
       const s = slots.get(id);
-      encoder.copyTextureToTexture({texture: target, origin: [region[0], region[1]]}, {texture: s.contentAfter, origin: [region[0], region[1]]}, [region[2], region[3]]);
+      encoder.copyTextureToTexture({texture: target, origin: [region[0], region[1]]}, {texture: sharedContentAfter, origin: [region[0], region[1]]}, [region[2], region[3]]);
       const u = (s.contentU ??= uniform(16));
       device.queue.writeBuffer(u, 0, new Float32Array([s.alloc.x, s.alloc.y, 0, 0]));
       const p = encoder.beginRenderPass({colorAttachments: [{view: target.createView(), loadOp: 'load', storeOp: 'store'}]});
       p.setScissorRect(...region);
       p.setPipeline(contentPipe);
-      p.setBindGroup(0, device.createBindGroup({layout: contentPipe.getBindGroupLayout(0), entries: [{binding: 0, resource: s.sdf.createView()}, {binding: 1, resource: s.contentBefore.createView()},
-        {binding: 2, resource: s.contentAfter.createView()}, {binding: 3, resource: {buffer: u}}]}));
+      p.setBindGroup(0, device.createBindGroup({layout: contentPipe.getBindGroupLayout(0), entries: [{binding: 0, resource: s.sdf.createView()}, {binding: 1, resource: sharedContentBefore.createView()},
+        {binding: 2, resource: sharedContentAfter.createView()}, {binding: 3, resource: {buffer: u}}]}));
       p.draw(3);
       p.end();
     },
@@ -671,11 +668,7 @@ export async function createRegularGlassRenderer(device) {
       if (!recipe || !s.alloc) return;
       const shortSide = glassShortSide(surfaces, dpr);
       const a = s.alloc, [W, H] = [target.width, target.height];
-      if (s.hlKey !== `${W}x${H}`) {
-        retire(s.snapshot);
-        s.snapshot = device.createTexture({size: [W, H], format: 'rgba8unorm', usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING});
-        s.hlKey = `${W}x${H}`;
-      }
+      sharedSnap = ensureShared(sharedSnap, W, H);
       const [ox, oy, ew, eh] = [a.x, a.y, a.w, a.h];
       const v = new Float32Array(48);
       [[ox, oy, 0, 0], [ox + ew, oy, ew, 0], [ox + ew, oy + eh, ew, eh], [ox, oy + eh, 0, eh]].forEach(([x, y, u, w], i) => v.set([x, y, 0, 1, u, w], i * 12));
@@ -700,10 +693,10 @@ export async function createRegularGlassRenderer(device) {
           const pipeline = rimPipes[input.kind === 'rect' ? 'rect' : 'curve'], d = ((s.rimBuffers ??= [])[i] ??= {vertices: device.createBuffer({size: 768, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST}), indices: device.createBuffer({size: 108, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST}), vertex: uniform(80), geometry: uniform(112), highlight: uniform(368)});
           input.vertexUniform.set(orthographicProjection([W, H]));
           for (const [name, data] of [['vertices', input.vertices], ['indices', input.indices], ['vertex', input.vertexUniform], ['geometry', input.uniform], ['highlight', u]]) device.queue.writeBuffer(d[name], 0, data);
-          encoder.copyTextureToTexture({texture: target, origin: [qx, qy]}, {texture: s.snapshot, origin: [qx, qy]}, [qw, qh]);
+          encoder.copyTextureToTexture({texture: target, origin: [qx, qy]}, {texture: sharedSnap, origin: [qx, qy]}, [qw, qh]);
           const p = encoder.beginRenderPass({colorAttachments: [{view: target.createView(), loadOp: 'load', storeOp: 'store'}]});
           p.setPipeline(pipeline);
-          p.setBindGroup(0, device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer: d.vertex}}, {binding: 1, resource: {buffer: d.geometry}}, {binding: 3, resource: {buffer: d.highlight}}, {binding: 4, resource: s.snapshot.createView()}]}));
+          p.setBindGroup(0, device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer: d.vertex}}, {binding: 1, resource: {buffer: d.geometry}}, {binding: 3, resource: {buffer: d.highlight}}, {binding: 4, resource: sharedSnap.createView()}]}));
           p.setScissorRect(qx, qy, qw, qh);
           p.setVertexBuffer(0, d.vertices);
           p.setIndexBuffer(d.indices, 'uint16');
@@ -713,12 +706,12 @@ export async function createRegularGlassRenderer(device) {
         return;
       }
       const pass = (buffer) => {
-        encoder.copyTextureToTexture({texture: target, origin: [qx, qy]}, {texture: s.snapshot, origin: [qx, qy]}, [qw, qh]);
+        encoder.copyTextureToTexture({texture: target, origin: [qx, qy]}, {texture: sharedSnap, origin: [qx, qy]}, [qw, qh]);
         const p = encoder.beginRenderPass({colorAttachments: [{view: target.createView(), loadOp: 'load', storeOp: 'store'}]});
         p.setPipeline(rimPipes.raster);
         p.setBindGroup(0, device.createBindGroup({layout: rimPipes.raster.getBindGroupLayout(0), entries: [
           {binding: 0, resource: {buffer: s.hlVertexU}}, {binding: 1, resource: {buffer}}, {binding: 2, resource: s.sdf.createView()},
-          {binding: 3, resource: s.snapshot.createView()}, {binding: 4, resource: nearest}, {binding: 5, resource: {buffer: lodFor(s, rimOpacity)}}]}));
+          {binding: 3, resource: sharedSnap.createView()}, {binding: 4, resource: nearest}, {binding: 5, resource: {buffer: lodFor(s, rimOpacity)}}]}));
         p.setScissorRect(qx, qy, qw, qh);
         p.setVertexBuffer(0, s.hlVertices);
         p.setIndexBuffer(quadIndices, 'uint16');
@@ -736,18 +729,19 @@ export async function createRegularGlassRenderer(device) {
         });
         return;
       }
-      encoder.copyTextureToTexture({texture: target, origin: [qx, qy]}, {texture: s.snapshot, origin: [qx, qy]}, [qw, qh]);
+      encoder.copyTextureToTexture({texture: target, origin: [qx, qy]}, {texture: sharedSnap, origin: [qx, qy]}, [qw, qh]);
       const p = encoder.beginRenderPass({colorAttachments: [{view: target.createView(), loadOp: 'load', storeOp: 'store'}]});
       p.setPipeline(rimPipes.raster);
       p.setBindGroup(0, device.createBindGroup({layout: rimPipes.raster.getBindGroupLayout(0), entries: [
         {binding: 0, resource: {buffer: s.hlVertexU}}, {binding: 1, resource: {buffer: s.hlU}}, {binding: 2, resource: s.sdf.createView()},
-        {binding: 3, resource: s.snapshot.createView()}, {binding: 4, resource: nearest}, {binding: 5, resource: {buffer: lodFor(s, rimOpacity)}}]}));
+        {binding: 3, resource: sharedSnap.createView()}, {binding: 4, resource: nearest}, {binding: 5, resource: {buffer: lodFor(s, rimOpacity)}}]}));
       p.setScissorRect(qx, qy, qw, qh);
       p.setVertexBuffer(0, s.hlVertices);
       p.setIndexBuffer(quadIndices, 'uint16');
       p.drawIndexed(6);
       p.end();
     },
+    inFlight() { let n = 0; for (const s of slots.values()) if (s.lumaMapping) n++; return n; },
     collect(onLuma) {
       for (const [id, s] of slots) {
         if (!s.lumaCopied || s.lumaMapping) continue;
@@ -775,6 +769,8 @@ export async function createRegularGlassRenderer(device) {
     },
     destroy() {
       for (const id of [...slots.keys()]) this.release(id);
+      for (const t of [sharedSnap, sharedTintSnap, sharedGlowUnder, sharedContentBefore, sharedContentAfter]) t?.destroy();
+      sharedSnap = sharedTintSnap = sharedGlowUnder = sharedContentBefore = sharedContentAfter = null;
       quadIndices.destroy(); zeroLod.destroy();
     },
   };

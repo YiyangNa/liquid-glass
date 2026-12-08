@@ -1,6 +1,7 @@
 import {Tabs} from '@base-ui/react/tabs';
-import {Children, createContext, isValidElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement, type ReactNode} from 'react';
-import {Glass, GlassContainer, GlassLayer, NamedIcon, useFrameScope, useGlassFlexReset, useGlassPlatform, useGlassPose, useGlassScheme, useIcon, Vibrant} from './react';
+import {Children, Fragment, createContext, isValidElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement, type ReactNode} from 'react';
+import {Glass, GlassContainer, GlassLayer, NamedIcon, useFrameScope, useGlassDpr, useGlassFlexReset, useGlassPlatform, useGlassPose, useGlassScheme, useGlassSizeClass, useIcon, useTouchAction, Vibrant, useSafeArea} from './react';
+import {TopTabBar, type TabSectionGroup} from './tabBarTop';
 import {fallbackFrame} from './iconFallback';
 import {toneCSS, type GlassScheme} from './palette';
 import type {LensFrame} from './lensGPU';
@@ -33,6 +34,15 @@ export type TabProps<T> = {
   role?: 'search'};
 /** A tab of a `<TabView>`: its page and its item in the bar. Renders nothing itself. */
 export function Tab<T>(_: TabProps<T>): null { return null; }
+/** Props of `TabSection`. */
+export type TabSectionProps = {
+  /** The section's heading in a `.sidebarAdaptable` sidebar. */
+  title: string;
+  /** Its `<Tab>`s. */
+  children?: ReactNode;
+};
+/** A group of `<Tab>`s in a `<TabView sidebarAdaptable>` sidebar (SwiftUI's `TabSection`). Renders nothing itself. */
+export function TabSection(_: TabSectionProps): null { return null; }
 
 export function tabBarLayout(text: number[], image: number[], screen: {w: number; h: number}, safe: [number, number, number, number], search = false, fill = false) {
   const n = text.length, outer = 21, height = 62, minimum = 54, variable = n > 3, extra = variable ? 12 : 0;
@@ -141,12 +151,50 @@ export type TabViewProps<T> = {
   minimized?: boolean;
   /** Called when it minimizes or expands. */
   onMinimizedChange?: (minimized: boolean) => void;
+  /** SwiftUI's `.tabViewStyle(.sidebarAdaptable)`: at regular width adds a sidebar toggle to the top bar that morphs into a floating sidebar. */
+  sidebarAdaptable?: boolean;
+  /** Whether the `.sidebarAdaptable` sidebar is open (controlled). */
+  sidebarOpen?: boolean;
+  /** Initial sidebar open state when uncontrolled (default false). */
+  defaultSidebarOpen?: boolean;
+  /** Called when the sidebar opens or closes. */
+  onSidebarOpenChange?: (open: boolean) => void;
   style?: CSSProperties; className?: string;
 };
 
 /** Pages under a glass tab bar; the selection moves as a glass lens. One page shows at a time. */
-export function TabView<T>({selection, defaultSelection, onSelectionChange, children, safeArea = [62, 0, 34, 0], searchText = '', onSearchTextChange, searchPrompt = 'Search', keyboard = 0, accessory, minimizeBehavior = 'automatic', minimized: givenMin, onMinimizedChange, style, className}: TabViewProps<T>) {
-  const all = Children.toArray(children).filter((c): c is ReactElement<TabProps<T>> => isValidElement(c) && c.type === Tab).map((c) => c.props);
+export function TabView<T>({selection, defaultSelection, onSelectionChange, children, safeArea: safeAreaGiven, searchText = '', onSearchTextChange, searchPrompt = 'Search', keyboard = 0, accessory, minimizeBehavior = 'automatic', minimized: givenMin, onMinimizedChange, sidebarAdaptable = false, sidebarOpen: givenSidebar, defaultSidebarOpen = false, onSidebarOpenChange, style, className}: TabViewProps<T>) {
+  const touch = useTouchAction();
+  const safeArea = useSafeArea(safeAreaGiven);
+  const sections: TabSectionGroup<T>[] = [];
+  const all: TabProps<T>[] = [];
+  let loose: TabProps<T>[] = [];
+  const flushLoose = () => { if (loose.length) { sections.push({tabs: loose}); loose = []; } };
+  const collectTabs = (node: ReactNode, out: TabProps<T>[]) => {
+    for (const x of Children.toArray(node)) {
+      if (!isValidElement(x)) continue;
+      if (x.type === Fragment) collectTabs((x.props as {children?: ReactNode}).children, out);
+      else if (x.type === Tab) out.push(x.props as TabProps<T>);
+    }
+  };
+  const walk = (node: ReactNode) => {
+    for (const c of Children.toArray(node)) {
+      if (!isValidElement(c)) continue;
+      if (c.type === Fragment) walk((c.props as {children?: ReactNode}).children);
+      else if (c.type === Tab) { const p = c.props as TabProps<T>; all.push(p); loose.push(p); }
+      else if (c.type === TabSection) {
+        flushLoose();
+        const sp = c.props as TabSectionProps, stabs: TabProps<T>[] = [];
+        collectTabs(sp.children, stabs);
+        all.push(...stabs);
+        if (stabs.length) sections.push({title: sp.title, tabs: stabs});
+      }
+    }
+  };
+  walk(children);
+  flushLoose();
+  const [ownSidebar, setOwnSidebar] = useState(defaultSidebarOpen), sidebarOpen = givenSidebar ?? ownSidebar;
+  const setSidebarOpen = (v: boolean) => { if (givenSidebar === undefined) setOwnSidebar(v); if (v !== sidebarOpen) onSidebarOpenChange?.(v); };
   const tabs = all.filter((t) => t.role !== 'search'), searchTab = all.find((t) => t.role === 'search') ?? null;
   const [own, setOwn] = useState<T | undefined>(defaultSelection ?? all[0]?.value), value = selection ?? own;
   const page = Math.max(0, all.findIndex((t) => Object.is(t.value, value))), searching = !!searchTab && Object.is(searchTab.value, value);
@@ -155,8 +203,9 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
   const lastBar = useRef(0), found = tabs.findIndex((t) => Object.is(t.value, value));
   if (found >= 0) lastBar.current = found;
   const index = found >= 0 ? found : Math.min(lastBar.current, Math.max(0, tabs.length - 1));
-  const scheme = useGlassScheme() as 'light' | 'dark', dpr = typeof window === 'undefined' ? 3 : window.devicePixelRatio || 3, platform = useGlassPlatform();
+  const scheme = useGlassScheme() as 'light' | 'dark', dpr = useGlassDpr(), platform = useGlassPlatform();
   const scope = useFrameScope();
+  const regular = useGlassSizeClass() === 'regular';
   const root = useRef<HTMLDivElement>(null), measurers = useRef<HTMLDivElement>(null), pages = useRef<(HTMLDivElement | null)[]>([]), bars = useRef<HTMLDivElement>(null);
   const [hiddenBy, setHiddenBy] = useState<Record<number, boolean>>({});
   const reporters = useMemo(() => all.map((_, i) => (h: boolean) => setHiddenBy((s) => (!!s[i] === h ? s : {...s, [i]: h}))), [all.length]);
@@ -169,8 +218,17 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
     const spans = [...pr.children] as HTMLElement[], t = tabs.map((_, i) => [spans[2 * i].getBoundingClientRect().width / k, spans[2 * i + 1].getBoundingClientRect().width / k] as [number, number]);
     setTexts((s) => (s.length === t.length && s.every((v, i) => Math.abs(v[0] - t[i][0]) + Math.abs(v[1] - t[i][1]) < 1e-3) ? s : t));
   };
+  const measureRef = useRef(measure);
+  measureRef.current = measure;
   useLayoutEffect(measure);
-  useLayoutEffect(() => { document.fonts?.ready.then(measure); }, []);
+  useLayoutEffect(() => {
+    const el = root.current;
+    document.fonts?.ready.then(() => measureRef.current());
+    if (!el) return;
+    const ro = new ResizeObserver(() => measureRef.current());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   useLayoutEffect(() => {
     const id = pages.current[page]?.querySelector<HTMLElement>('[data-lg-pocket-id]')?.dataset.lgPocketId;
     if (bars.current) { if (id) bars.current.dataset.lgBars = id; else delete bars.current.dataset.lgBars; }
@@ -183,7 +241,7 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
     hint: {value: 1, velocity: 0, target: 1, response: .1, damping: .8}, t: 0, off: () => {}}).current;
   sa.pivot = [screen.w / 2 - L.frame.x - L.frame.w / 2, (screen.h - (L.frame.y - accTop)) / 2 - accTop - L.frame.h / 2];
   useEffect(() => {
-    if (minimizeBehavior !== 'onScrollDown' || !accTop) return;
+    if (minimizeBehavior !== 'onScrollDown' || !accTop || regular) return;
     const el = pages.current[page]?.querySelector<HTMLElement>('[data-lg-scroll]');
     if (!el) return;
     sa.last = el.scrollTop; sa.tag = 2;
@@ -240,7 +298,7 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
       el.removeEventListener('scroll', onScroll); el.removeEventListener('touchstart', down); el.removeEventListener('touchend', up);
       el.removeEventListener('touchcancel', up); el.removeEventListener('wheel', wheel); clearTimeout(sa.idle);
     };
-  }, [page, minimizeBehavior, accTop]);
+  }, [page, minimizeBehavior, accTop, regular]);
   useEffect(() => () => sa.off(), []);
   const minimizedRef = useRef(minimized); minimizedRef.current = minimized;
   const setMinimizedRef = useRef(setMinimized); setMinimizedRef.current = setMinimized;
@@ -373,11 +431,18 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
     c: null as Track | null, lc: null as Track | null, cp: null as Chan | null, closing: null as Box | null, p: null as Chan | null,
     icon: null as Track | null, mag: null as Track | null, fw: 286, follow: false, loop: frameLoop(scope),
     accLate: null as {at: number; apply: (t: number, b: Track) => Track} | null,
-    band: null as {collapse: boolean; t0: number; from: number; c: Chan | null} | null, bandLoop: frameLoop(scope), bandOn: false}).current;
+    band: null as {collapse: boolean; t0: number; from: number; c: Chan | null} | null, bandLoop: frameLoop(scope), bandOn: false,
+    screen: null as {w: number; h: number} | null, regular: null as boolean | null}).current;
   const bandAt = (b: {collapse: boolean; t0: number; from: number; c: Chan | null}, t: number) => bandAtOf(b, t, accTop);
   const now = clock() * 1000, T = targets(), modeChanged = m.mode !== null && m.mode !== circled;
+  const resized = m.screen !== null && (m.screen.w !== screen.w || m.screen.h !== screen.h || m.regular !== regular);
+  m.screen = screen; m.regular = regular;
+  if (resized) {
+    if (!g.tracking) g.x = null;
+    m.accLate = null; m.band = null; m.bandOn = false;
+  }
   if (searching) m.fw = T.b.w;
-  const layout = (k: Track | null, b: Box) => (!k || modeChanged ? snapTo(b, now) : trackTo(k, b, now, false, LAYOUT));
+  const layout = (k: Track | null, b: Box) => (!k || modeChanged || resized ? snapTo(b, now) : trackTo(k, b, now, false, LAYOUT));
   m.la = layout(m.la, T.a); m.lb = layout(m.lb, T.b);
   const la = boxOf(m.la, now), lbx = boxOf(m.lb, now);
   if (modeChanged) for (const [k, el] of [['a', platter('a')], ['b', platter('b')]] as const) {
@@ -401,13 +466,14 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
     }
     if (m.accLate && now >= m.accLate.at) { m.b = m.accLate.apply(m.accLate.at, m.b); m.accLate = null; }
   }
-  if (m.follow) { m.a = m.la; m.b = m.lb; }
+  if (resized) { m.a = snapTo(T.a, now); m.b = snapTo(T.b, now); }
+  else if (m.follow) { m.a = m.la; m.b = m.lb; }
   else {
     m.a = m.a ? trackTo(m.a, la, now) : snapTo(T.a, now);
     if (!accTop || !m.b) m.b = m.b ? trackTo(m.b, lbx, now) : snapTo(T.b, now);
   }
   const missingIn = (f: Box): Box => ({x: f.x + f.w / 2 - S * .2, y: f.y + f.h / 2 - S * .2, w: S * .4, h: S * .4});
-  if (T.c) { m.closing = null; if (!m.lc) { m.lc = snapTo(T.c, now); m.c = snapTo(missingIn(boxOf(m.b, now)), now); m.cp = chan(0, now); } m.lc = trackTo(m.lc, T.c, now, false, LAYOUT); m.cp = steerTo(m.cp, 1, now, true); }
+  if (T.c) { m.closing = null; if (!m.lc) { m.lc = snapTo(T.c, now); m.c = snapTo(missingIn(boxOf(m.b, now)), now); m.cp = chan(0, now); } m.lc = resized ? snapTo(T.c, now) : trackTo(m.lc, T.c, now, false, LAYOUT); m.cp = steerTo(m.cp, 1, now, true); }
   else if (m.lc) {
     if (!m.closing) {
       m.closing = missingIn(T.b); m.lc = snapTo(m.closing, now);
@@ -416,14 +482,14 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
     }
     m.cp = steerTo(m.cp, 0, now, true);
   }
-  if (m.lc) m.c = trackTo(m.c, boxOf(m.lc, now), now);
+  if (m.lc) m.c = resized ? snapTo(boxOf(m.lc, now), now) : trackTo(m.c, boxOf(m.lc, now), now);
   if (m.closing && m.cp && m.c && resting(m.cp, now) && trackResting(m.c, now)) { m.c = m.lc = m.cp = null; m.closing = null; }
-  m.p = steerTo(m.p, circled ? 1 : 0, now, true);
+  m.p = resized ? chan(circled ? 1 : 0, now) : steerTo(m.p, circled ? 1 : 0, now, true);
   const iconBar = (() => { const b0 = L.buttons[index] ?? {x: 0, y: 4, w: 0, h: 54}, f = iconFrame(back); return {x: b0.x + Math.round((b0.w - f[0]) / 2), y: b0.y + (f[2] ?? 6), w: f[0], h: f[1]}; })();
   const iconCircle = (() => { const f = iconFrame(back); return {x: (S - f[0]) / 2, y: (S - f[1]) / 2, w: f[0], h: f[1]}; })();
   const magCircle = {x: (L.search?.w ?? 62) / 2 - 14, y: (L.frame.h - 26.67) / 2, w: 28, h: 26.67}, magField = {x: 13, y: 14.33, w: 20.33, h: 18.67};
-  m.icon = m.icon && !modeChanged ? m.icon : m.icon ? trackTo(m.icon, circled ? iconCircle : iconBar, now, true) : snapTo(circled ? iconCircle : iconBar, now);
-  m.mag = m.mag && !modeChanged ? m.mag : m.mag ? trackTo(m.mag, searching ? magField : magCircle, now, true) : snapTo(searching ? magField : magCircle, now);
+  m.icon = resized || !m.icon ? snapTo(circled ? iconCircle : iconBar, now) : !modeChanged ? m.icon : trackTo(m.icon, circled ? iconCircle : iconBar, now, true);
+  m.mag = resized || !m.mag ? snapTo(searching ? magField : magCircle, now) : !modeChanged ? m.mag : trackTo(m.mag, searching ? magField : magCircle, now, true);
   if (modeChanged && accTop) {
     const minRel = screen.h - Math.min(safeArea[2], 28) - S - L.frame.y + accTop, cur = m.band ? bandAt(m.band, now) ?? (circled ? 0 : minRel) : circled ? 0 : minRel;
     m.band = circled ? {collapse: true, t0: now, from: cur, c: null} : {collapse: false, t0: now, from: cur, c: {from: cur, v: 0, to: 0, t0: now, ...POCKET_EXPAND}};
@@ -484,10 +550,13 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
           <TabBarVisibility.Provider value={reporters[i]}>{t.children}</TabBarVisibility.Provider>
         </div>
       ))}
+      {regular && <TopTabBar tabs={tabs} sections={sections} searchTab={searchTab} index={index} searching={searching} choose={choose} pickSearch={() => pick(searchTab)}
+        tabId={(i) => `${uid}-tab-${i}`} panelId={(t) => `${uid}-panel-${all.indexOf(t)}`} screen={screen} safeArea={safeArea} page={() => pages.current[page] ?? null}
+        accessory={accessory} hidden={!!hiddenBy[page]} sidebarAdaptable={sidebarAdaptable} sidebarOpen={sidebarOpen} onSidebarOpenChange={setSidebarOpen} />}
       { }
-      <div ref={bars} data-lg-edge="bottom" {...(hiddenBy[page] ? {'data-lg-hidden': '', inert: true} : {})} style={{position: 'absolute', left: 0, right: 0, top: L.frame.y - accTop, bottom: 0, pointerEvents: 'none', visibility: hiddenBy[page] ? 'hidden' : undefined}}>
+      {!regular && <div ref={bars} data-lg-edge="bottom" {...(hiddenBy[page] ? {'data-lg-hidden': '', inert: true} : {})} style={{position: 'absolute', left: 0, right: 0, top: L.frame.y - accTop, bottom: 0, pointerEvents: 'none', visibility: hiddenBy[page] ? 'hidden' : undefined}}>
         <Tabs.List ref={tablist} activateOnFocus onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onLostPointerCapture={up}
-          data-lg-flex-scope="" style={{position: 'absolute', left: L.frame.x, top: accTop, width: L.frame.w, height: L.frame.h, pointerEvents: 'auto', touchAction: 'none', userSelect: 'none'}}>
+          data-lg-flex-scope="" style={{position: 'absolute', left: L.frame.x, top: accTop, width: L.frame.w, height: L.frame.h, pointerEvents: 'auto', touchAction: touch, userSelect: 'none'}}>
           <GlassContainer spacing={6} animation={null} backdrop={lifted ? undefined : bars}>
             { }
             <Glass data-lg-tab-platter="a" data-lg-under-source={underKey} glassId="tab-bar" radius="capsule" bar interactive data-lg-flex-host="" data-lg-uikit-platter="" role={searching ? 'tab' : undefined} aria-label={searching ? back?.title : undefined}
@@ -523,7 +592,7 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
                     fontSize: 17, lineHeight: '20.333px', color: 'var(--lg-label)', caretColor: 'rgb(20, 111, 225)'}} />
               </>)}
               { }
-              {!iconMoving && (searching ? <span aria-hidden="true" style={{position: 'absolute', left: 13, top: 14.33, color: toneCSS('label', platterScheme('b'), true), lineHeight: 0}}><NamedIcon name="magnifyingglass" size={17} /></span>
+              {!iconMoving && (searching ? <span aria-hidden="true" style={{position: 'absolute', left: 13, top: 14.33, color: toneCSS('label', platterScheme('b'), true, platform), lineHeight: 0}}><NamedIcon name="magnifyingglass" size={17} /></span>
                 : <Vibrant aria-hidden="true" tone="tab-label" style={{position: 'absolute', inset: 0}}>
                   {typeof searchTab.icon === 'string' || searchTab.icon == null ? <CentredSymbol name={typeof searchTab.icon === 'string' ? searchTab.icon : 'magnifyingglass'} side={L.search.w} height={L.frame.h} />
                     : <div style={{position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center'}}>{searchTab.icon}</div>}
@@ -567,7 +636,7 @@ export function TabView<T>({selection, defaultSelection, onSelectionChange, chil
               </>}
           </div>}
         </Tabs.List>
-      </div>
+      </div>}
     </Tabs.Root>
   );
 }

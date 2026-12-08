@@ -143,6 +143,7 @@ export const IOS26_5: Platform = {
       },
       'notification-date': [1.00445, -0.384424, -0.0740304, 0, 0.538, -0.195383, 0.816138, -0.0747552, 0, 0.538, -0.196108, -0.383336, 1.12544, 0, 0.538, 0, 0, 0, 1, 0],
       'popover-shadow': [0.671875, -0.171875, 0.078125, 0, 0, -0.09375, 0.578125, 0.078125, 0, 0.015625, -0.09375, -0.171875, 0.828125, 0, 0, -0.234375, -0.453125, -0.09375, 1, 0],
+      'sheet-shadow': [.7969, -.1875, .0781, 0, 0, -.0938, .7188, .0938, 0, .0156, -.0938, -.1875, .9688, 0, -.0156, -.25, -.5, -.0938, 1, 0],
     },
     menu: {label: {light: 'rgb(0 0 0 / .96)', dark: 'rgb(255 255 255 / .96)'}, header: {light: 'rgb(60 60 67 / .6)', dark: 'rgb(235 235 245 / .6)'},
       separator: {light: 'rgb(0 0 0 / .08)', dark: 'rgb(255 255 255 / .08)'}, indicator: {light: 'rgb(0 0 0 / .35)', dark: 'rgb(255 255 255 / .35)'}},
@@ -191,7 +192,7 @@ export const IOS26_5: Platform = {
     alphas: {light: {replay: {darkening: 0, lightening: 0.85}, plain: {darkening: 0.25, lightening: 0}},
       dark: {replay: {darkening: 0.85, lightening: 0}, plain: {darkening: 0.6, lightening: 0}, plainUnderLightGlass: {darkening: 0.1, lightening: 0}}, hard: 0.9},
     luminance: {lightFloor: 0.75, darkCeiling: 0.4},
-    springs: {alpha: 0.6, visibility: 0.2},
+    springs: {alpha: 0.6, visibility: 0.2, floatingDelay: 26},
     interval: 250,
   },
 };

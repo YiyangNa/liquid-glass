@@ -1,7 +1,7 @@
 import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode} from 'react';
 import {RadioGroup} from '@base-ui/react/radio-group';
 import {Radio} from '@base-ui/react/radio';
-import {GlassLayer, useGlassScheme, useLayoutChanged} from './react';
+import {GlassLayer, useGlassDpr, useGlassScheme, useLayoutChanged, useTouchAction} from './react';
 import {commit, frameLoop} from './frame';
 import {pixelsURL, supercircleField} from './supercircle';
 import {lensClock, springAt, useLiquidLens, type LensSpec, type LensSpring} from './liquidLens';
@@ -116,9 +116,19 @@ export type PickerProps<T> = {
 };
 
 /** A segmented control. Tap a segment, or drag the selection, which lifts into a glass lens while held. Arrow keys move the selection. */
-export function Picker<T>({options, selection, defaultSelection, onChange, width, disabled = false, style, className, 'aria-label': label, name}: PickerProps<T>) {
-  const scheme = useGlassScheme() as 'light' | 'dark', dpr = typeof window === 'undefined' ? 3 : window.devicePixelRatio || 3;
-  const [own, setOwn] = useState<T | undefined>(defaultSelection ?? options[0]?.value), value = selection ?? own;
+export function Picker<T>(props: PickerProps<T>) {
+  const [own, setOwn] = useState<T | undefined>(props.defaultSelection ?? props.options[0]?.value);
+  if (!props.options.length) return null;
+  const value = props.selection ?? own ?? props.options[0].value;
+  return <PickerSegments {...props} selection={value} onChange={(next) => {
+    setOwn(() => next);
+    props.onChange?.(next);
+  }} />;
+}
+
+function PickerSegments<T>({options, selection: value, onChange, width, disabled = false, style, className, 'aria-label': label, name}: PickerProps<T>) {
+  const touch = useTouchAction();
+  const scheme = useGlassScheme() as 'light' | 'dark', dpr = useGlassDpr();
   const index = Math.max(0, options.findIndex((o) => Object.is(o.value, value)));
   const root = useRef<HTMLDivElement>(null), measurers = useRef<HTMLDivElement>(null), labels = useRef<(HTMLSpanElement | null)[]>([]);
   const [texts, setTexts] = useState<[number, number][]>([]);
@@ -144,7 +154,7 @@ export function Picker<T>({options, selection, defaultSelection, onChange, width
   const each = width !== undefined ? Math.floor(width / n) : fit, widths = options.map((_, i) => (i === n - 1 && width !== undefined ? width - each * (n - 1) : each));
   const xs = widths.map((_, i) => widths.slice(0, i).reduce((a, b) => a + b, 0)), W = xs[n - 1] + widths[n - 1];
   const track = trackURL(widths, scheme, dpr), rest = restOf(widths[index] - 2 * INSET, scheme, dpr);
-  const choose = (i: number) => { if (disabled || options[i]?.disabled) return; setOwn(options[i].value); if (!Object.is(options[i].value, value)) onChange?.(options[i].value); };
+  const choose = (i: number) => { const o = options[i]; if (o && !disabled && !o.disabled && !Object.is(o.value, value)) onChange?.(o.value); };
   const centre = (i: number) => xs[i] + widths[i] / 2;
 
   const [, redraw] = useState(0);
@@ -212,7 +222,7 @@ export function Picker<T>({options, selection, defaultSelection, onChange, width
 
   return (
     <RadioGroup ref={root} data-lg-ring="within" className={className} aria-label={label} disabled={disabled} name={name} value={index} onValueChange={(v) => choose(v as number)}
-      style={{position: 'relative', width: W, height: FRAME_H, opacity: disabled ? 0.5 : undefined, userSelect: 'none', touchAction: 'none', '--lg-ring-bottom': `${H - FRAME_H}px`, '--lg-corner': '9999px', ...style} as CSSProperties}
+      style={{position: 'relative', width: W, height: FRAME_H, opacity: disabled ? 0.5 : undefined, userSelect: 'none', touchAction: touch, '--lg-ring-bottom': `${H - FRAME_H}px`, '--lg-corner': '9999px', ...style} as CSSProperties}
       onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onLostPointerCapture={up}>
       <div ref={measurers} aria-hidden="true" style={{position: 'absolute', visibility: 'hidden', pointerEvents: 'none', whiteSpace: 'nowrap', fontSize: FONT}}>
         {options.map((o, i) => [<span key={`r${i}`} style={{position: 'absolute', fontWeight: 400}}>{o.label}</span>, <span key={`m${i}`} style={{position: 'absolute', fontWeight: 500}}>{o.label}</span>])}

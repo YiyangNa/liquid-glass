@@ -1,14 +1,15 @@
-import {Children, cloneElement, createContext, isValidElement, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type Ref} from 'react';
-import {GlassLayer, NamedIcon, useFrameScope, useGlassMotion, useGlassScheme} from './react';
+import {Children, cloneElement, createContext, Fragment, isValidElement, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactElement, type ReactNode, type Ref} from 'react';
+import {GlassLayer, NamedIcon, useFrameScope, useGlassDpr, useGlassIdiom, useGlassMotion, useGlassScheme, useGlassSizeClass} from './react';
 import {layoutBox} from './renderer';
 import {addTicker, commit, frameNow, present} from './frame';
 import {ScrollView, type ScrollEdgeEffect} from './scrollView';
-import {TopBar, Toolbar, ToolbarGroup, ToolbarItem} from './toolbar';
-import {SearchBar, SearchField, type SearchBarProps} from './search';
+import {TopBar, TopEdgeMarked, Toolbar, ToolbarGroup, ToolbarItem, ToolbarSpacer, useBarFrame} from './toolbar';
+import {DRAWER, DRAWER_IDIOM, DrawerSearchField, InlineSearchField, SearchBar, SearchField, type DrawerHost, type SearchBarProps} from './search';
 import {hostsOf, Pulse, TOOLBAR_MORPH} from './morph';
 import {TabBarVisibility} from './tabView';
 
-interface NavItem { title?: string; trailing?: ReactNode; toolbar?: ReactNode; pocket: string; titles?: Titles; tabBar?: 'visible' | 'hidden' }
+interface NavItem { title?: string; leading?: ReactNode; trailing?: ReactNode; toolbar?: ReactNode; pocket: string; titles?: Titles; tabBar?: 'visible' | 'hidden'; drawer?: Drawer; inline?: SearchBarProps }
+type Drawer = {props: SearchBarProps; host: DrawerHost};
 type Titles = {inline: number; large: number; collapsed: boolean; height: number};
 
 function createStore() {
@@ -26,7 +27,7 @@ function createStore() {
 type Store = ReturnType<typeof createStore>;
 const PageCtx = createContext<{store: Store; index: number} | null>(null);
 
-const PAGE = {response: .3, velocity: 8.77298168985721, parallax: .3, dim: .1, corner: 62};
+const PAGE = {response: .3, velocity: 8.77298168985721, parallax: .3, dim: .1, corner: {phone: 62, pad: 30}};
 const BARS = {response: .416, incoming: .04, blur: 10, removal: 1.45};
 const SHARED = {response: .416, damping: .75, delay: .078, pulse: {...TOOLBAR_MORPH.pulse, heightDelay: .145, widthDelay: .175, maxPoints: Infinity}};
 const TOOLBAR = {response: .416, damping: .75, onset: {push: .025, pop: .023}, blur: 10, scale: 1.2, cap: 16, edges: {push: .05, pop: 0}, swipeIn: .07};
@@ -95,6 +96,7 @@ function swipeStats() {
   };
 }
 
+export const PageOpaque = createContext(true);
 const NavCtx = createContext<{path: unknown[]; set: (path: unknown[]) => void} | null>(null);
 /** The enclosing `<NavigationStack>`'s path, with `push(value)` and `pop()`. */
 export function useNavigation<T = unknown>() {
@@ -108,7 +110,7 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
   destination?: (value: T, index: number) => ReactNode; children: ReactNode}) {
   const [own, setOwn] = useState<T[]>(defaultPath ?? []), path = given ?? own;
   const onPathChange = (p: T[]) => { if (given === undefined) setOwn(p); changed?.(p); };
-  const [store] = useState(createStore);
+  const [store] = useState(createStore), opaque = useContext(PageOpaque);
   const depth = path.length, pages = [children, ...path.map(destination)];
   const last = useRef({depth, pages}), [trans, setTrans] = useState<Transition | null>(null), swiped = useRef(false);
   const [barKey, setBarKey] = useState(0), [barSwapped, setBarSwapped] = useState(false);
@@ -129,7 +131,7 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
     setTrans(t);
   } else last.current = {depth, pages};
   const shown = t?.op === 'pop' ? [...pages, ...t.popped] : pages;
-  const root = useRef<HTMLDivElement>(null), scheme = useGlassScheme(), scope = useFrameScope(), motionOf = useGlassMotion();
+  const root = useRef<HTMLDivElement>(null), scheme = useGlassScheme(), scope = useFrameScope(), motionOf = useGlassMotion(), corner = PAGE.corner[useGlassIdiom()];
   const pop = useRef(() => {}); pop.current = () => { swiped.current = true; onPathChange(path.slice(0, -1)); };
   const motion = useRef<Motion>({cards: new Map(), dim: null, bars: new Map(), titles: new Map(), shared: null});
   const [ghosts, setGhosts] = useState<Ghost[]>([]), ghostsRef = useRef(ghosts); ghostsRef.current = ghosts;
@@ -214,11 +216,12 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
     const page = (i: number) => q(`:scope > [data-lg-nav-page="${i}"]`), bars = (i: number) => q(`:scope > [data-lg-bars-depth="${i}"]`);
     const title = (i: number) => bars(i)?.querySelector<HTMLElement>('[data-lg-inline-title]');
     const titleGroup = (i: number) => bars(i)?.querySelector<HTMLElement>('[data-lg-nav-title]'), slot = () => q(':scope > [data-lg-nav-toolbar]');
+    const drawerGroup = (i: number) => bars(i)?.querySelector<HTMLElement>('[data-lg-nav-drawer]');
     const hasBar = (i: number) => store.items.get(i)?.toolbar != null;
     const edge = (i: number) => bars(i)?.querySelector<HTMLElement>('[data-lg-edge="top"]');
     const layerOf = (h: HTMLElement, o: number | null) => { if (o === null) delete h.dataset.lgLayer; else h.dataset.lgLayer = `${o} 1 ${BARS.blur * (1 - o)}`; };
     const contentOf = (g: HTMLElement, o: number | null) => { for (const h of hostsOf(g)) layerOf(h, o); };
-    const platters = (i: number) => [...edge(i)?.querySelectorAll<HTMLElement>('.lg-glass') ?? []];
+    const platters = (i: number) => [...edge(i)?.querySelectorAll<HTMLElement>('.lg-glass') ?? []].filter((g) => !g.closest('[data-lg-nav-drawer]'));
     const content = (i: number, o: number | null) => { for (const g of platters(i)) contentOf(g, o); };
     const incoming = t.op === 'push' ? t.top : t.under, outgoing = t.op === 'push' ? t.under : t.top;
     type Box = {cx: number; cy: number; w: number; h: number};
@@ -330,7 +333,14 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
       present(page(t.under), {x: under});
       present(q(':scope > [data-lg-nav-dim]'), {opacity: dim});
       present(titleGroup(incoming), {opacity: ti}); present(titleGroup(outgoing), {opacity: to});
-      for (const i of [t.top, t.under]) { const g = titleGroup(i); if (g) g.toggleAttribute('data-lg-below-card', i === t.under); }
+      for (const i of [t.top, t.under]) {
+        const g = titleGroup(i); if (g) g.toggleAttribute('data-lg-below-card', i === t.under);
+        const dg = drawerGroup(i);
+        if (dg) {
+          dg.toggleAttribute('data-lg-below-card', i === t.under);
+          present(dg, {x: i === t.top ? px(top) : under, opacity: sw ? undefined : (i === outgoing ? bo : bi ?? 0)});
+        }
+      }
       const mt = matched();
       for (const g of mt?.out ?? platters(outgoing)) { present(g, outB.mode === 'dematerialize' ? {dematerialize: bo} : {dematerialize: undefined, materialize: bo}); contentOf(g, bo); }
       for (const g of mt?.inc ?? []) {
@@ -387,7 +397,9 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
     };
     const reset = () => {
       for (const i of [t.top, t.under]) {
-        present(page(i), {x: undefined}); present(title(i), {x: undefined}); present(titleGroup(i), {opacity: undefined}); titleGroup(i)?.removeAttribute('data-lg-below-card'); barAt(null); edges(null); from(false); topEdges(null);
+        present(page(i), {x: undefined}); present(title(i), {x: undefined}); present(titleGroup(i), {opacity: undefined}); titleGroup(i)?.removeAttribute('data-lg-below-card');
+        const dg = drawerGroup(i); if (dg) { present(dg, {x: undefined, opacity: undefined}); dg.removeAttribute('data-lg-below-card'); }
+        barAt(null); edges(null); from(false); topEdges(null);
         for (const g of platters(i)) present(g, {dematerialize: undefined, materialize: undefined, glass: undefined});
         content(i, null);
       }
@@ -482,11 +494,11 @@ export function NavigationStack<T>({path: given, defaultPath, onPathChange: chan
 }
             <div data-lg-nav-key={key} {...(page ? {'data-lg-nav-page': i} : {})} {...(show ? {} : {'data-lg-hidden': ''})}
               {...(!ghost && i === depth && page ? {} : {inert: true})}
-              {...(card || ghost ? {'data-lg-group': ''} : {})} {...(card ? {'data-lg-card': String(PAGE.corner)} : {})}
+              {...(card || ghost ? {'data-lg-group': ''} : {})} {...(card ? {'data-lg-card': String(corner)} : {})}
               style={{position: 'absolute', top: 0, bottom: 0, left: 0, width: '100%', visibility: show ? undefined : 'hidden'}}>
               {
 }
-              <GlassLayer aria-hidden style={{position: 'absolute', inset: 0, background: scheme === 'dark' ? '#000' : '#fff', pointerEvents: 'none'}} />
+              {opaque && <GlassLayer aria-hidden style={{position: 'absolute', inset: 0, background: scheme === 'dark' ? '#000' : '#fff', pointerEvents: 'none'}} />}
               {node}
             </div>
           </PageCtx.Provider>,
@@ -509,17 +521,73 @@ function TabBarReporter({store, index}: {store: Store; index: number}) {
   return null;
 }
 
-/** A page of a `<NavigationStack>`: its content scrolls under the bar, which shows its `title` ('inline' or a collapsing 'large' title), its `trailing` items, and its `toolbar` at the bottom. `tabBar="hidden"` hides a tab bar while it is shown. */
-export function NavigationPage({title, titleDisplayMode = 'inline', trailing, toolbar, tabBar, edgeEffect = 'soft', scrollRef, background, children}: {title?: string; titleDisplayMode?: 'inline' | 'large';
-  trailing?: ReactNode; toolbar?: ReactNode; tabBar?: 'visible' | 'hidden'; edgeEffect?: ScrollEdgeEffect; scrollRef?: Ref<HTMLDivElement>; background?: string; children?: ReactNode}) {
+/** A page of a `<NavigationStack>`: its content scrolls under the bar, which shows its `title` ('inline' or a collapsing 'large' title), its `leading` and `trailing` items (`<ToolbarGroup>`s: a sheet's Cancel and Save), and its `toolbar` at the bottom. `search`: a `<SearchBar>` in the bar's drawer, under the title (it moves up into the bar while searching); as the `toolbar` a `<SearchBar>` is placed automatically: the bottom bar on a phone, on an iPad (`idiom="pad"`) a trailing field in the navigation bar at regular width and the drawer at compact width. `tabBar="hidden"` hides a tab bar while it is shown. `contentTop` (an inline page): where its content starts, pt into it, for the top edge's visibility (a Form's: the bar's bottom, its content inset; the edge shows once content scrolls under the bar). */
+export function NavigationPage({title, titleDisplayMode = 'inline', leading, trailing, toolbar, search, tabBar, edgeEffect = 'soft', scrollRef, background, contentTop, children}: {title?: string; titleDisplayMode?: 'inline' | 'large';
+  leading?: ReactNode; trailing?: ReactNode; toolbar?: ReactNode; search?: ReactNode; tabBar?: 'visible' | 'hidden'; edgeEffect?: ScrollEdgeEffect; scrollRef?: Ref<HTMLDivElement>; background?: string; contentTop?: number; children?: ReactNode}) {
   const ctx = useContext(PageCtx), pocket = useId(), large = titleDisplayMode === 'large' && !!title;
   if (!ctx) throw new Error('<NavigationPage> must be a page of a <NavigationStack>');
   const {store, index} = ctx;
+  const frame = useBarFrame(), dy = frame.top - BAR.top, margin = frame.margin ?? 16;
   const [titles] = useState<Titles>(() => ({inline: 0, large: 1, collapsed: false, height: BAR.large}));
-  const scroller = useRef<HTMLDivElement | null>(null), largeTitle = useRef<HTMLDivElement>(null), scheme = useGlassScheme(), scope = useFrameScope();
+  const scroller = useRef<HTMLDivElement | null>(null), largeTitle = useRef<HTMLDivElement>(null), content = useRef<HTMLDivElement>(null), scheme = useGlassScheme(), scope = useFrameScope();
   const setScroller = (el: HTMLDivElement | null) => { scroller.current = el; if (typeof scrollRef === 'function') scrollRef(el); else if (scrollRef) (scrollRef as {current: HTMLDivElement | null}).current = el; };
-  useLayoutEffect(() => { store.set(index, {title, trailing, toolbar, pocket, titles: large ? titles : undefined, tabBar}); });
+  const idiom = useGlassIdiom(), sizeClass = useGlassSizeClass();
+  const auto = idiom === 'pad' && isValidElement(toolbar) && toolbar.type === SearchBar ? toolbar.props as SearchBarProps : null, inline = auto && sizeClass === 'regular' ? auto : undefined;
+  if (auto) toolbar = undefined;
+  const searchProps = isValidElement(search) && search.type === SearchBar ? search.props as SearchBarProps : auto && !inline ? auto : null;
+  const navRef = useRef({dy, large, hasSearch: !!searchProps});
+  navRef.current = {dy, large, hasSearch: !!searchProps};
+  const [drawer] = useState(() => ({fade: {large: 1, content: 1}, shift: 0, done: false, completions: 0, focusing: false, write: () => {}}));
+  const [host] = useState<DrawerHost>(() => ({
+    top: () => BAR.top + navRef.current.dy + (titles.height && navRef.current.large ? titles.height : BAR.inline),
+    under: () => navRef.current.large && (scroller.current?.scrollTop ?? 0) >= LARGE.collapse,
+    progress: (v, focusing) => {
+      const out = Math.max(0, 1 - v / DRAWER.fade), back = Math.min(1, Math.max(0, (1 - v - (1 - DRAWER.fade)) / DRAWER.fade));
+      drawer.fade.large = focusing ? out : back; drawer.fade.content = focusing ? out : 1; drawer.shift = v; drawer.focusing = focusing; drawer.done = false;
+      drawer.write();
+    },
+    complete: (focused) => {
+      drawer.done = focused; drawer.write();
+      if (focused && navRef.current.large && navRef.current.hasSearch) scroller.current?.setAttribute('data-lg-edge-at-once', String(++drawer.completions));
+    },
+  }));
+  const prevHasSearch = useRef(!!searchProps);
+  useLayoutEffect(() => {
+    const has = !!searchProps;
+    if (prevHasSearch.current === has) return;
+    prevHasSearch.current = has;
+    drawer.fade.large = 1; drawer.fade.content = 1; drawer.shift = 0; drawer.focusing = false; drawer.done = false;
+    const bars = `[data-lg-bars="${CSS.escape(pocket)}"]`, hit = document.querySelector<HTMLElement>(`${bars} [data-lg-nav-hit]`);
+    present(document.querySelector<HTMLElement>(`${bars} [data-lg-nav-content]`), {opacity: undefined, glass: undefined});
+    if (hit) hit.style.height = `${(large ? titles.height : BAR.inline) + (has ? DRAWER.height : 0)}px`;
+    if (large) {
+      present(largeTitle.current, {opacity: titles.large});
+      if (content.current) content.current.style.paddingTop = `${LARGE.inset + dy + (has ? DRAWER.height : 0)}px`;
+      if (largeTitle.current) largeTitle.current.style.top = `${LARGE.top + dy}px`;
+      scroller.current?.setAttribute('data-lg-content-top', String(has ? LARGE.inset + dy + DRAWER.height : LARGE.top + dy));
+      scroller.current?.removeAttribute('data-lg-edge-bottom');
+    }
+  }, [!!searchProps]);
+  useLayoutEffect(() => { store.set(index, {title, leading, trailing, toolbar, pocket, titles: large ? titles : undefined, tabBar, inline, ...(searchProps ? {drawer: {props: searchProps, host}} : {})}); });
   useLayoutEffect(() => () => store.delete(index), [store, index]);
+  const D = DRAWER_IDIOM[idiom], rise = (h: number) => (h + DRAWER.height - D.focused) * drawer.shift;
+  const up = rise(large ? titles.height : BAR.inline);
+  const contentTopNow = () => searchProps && !(drawer.focusing && !drawer.done) ? LARGE.inset + dy + DRAWER.height - rise(titles.height) : LARGE.top + dy - rise(titles.height);
+  drawer.write = () => {
+    const bars = `[data-lg-bars="${CSS.escape(pocket)}"]`, hit = document.querySelector<HTMLElement>(`${bars} [data-lg-nav-hit]`), f = drawer.fade.content;
+    present(document.querySelector<HTMLElement>(`${bars} [data-lg-nav-content]`), {opacity: f < 1 ? f : undefined, glass: f < 1 ? f : undefined});
+    const idle = (large ? titles.height : BAR.inline) + DRAWER.height;
+    if (hit && searchProps) hit.style.height = `${idle + (D.focused - idle) * drawer.shift}px`;
+    if (!large) return;
+    present(largeTitle.current, {opacity: titles.large * drawer.fade.large});
+    if (!searchProps) return;
+    const up = rise(titles.height);
+    if (content.current) content.current.style.paddingTop = `${LARGE.inset + dy + DRAWER.height - up}px`;
+    if (largeTitle.current) largeTitle.current.style.top = `${LARGE.top + dy - up}px`;
+    scroller.current?.setAttribute('data-lg-content-top', String(contentTopNow()));
+    if (drawer.focusing && !drawer.done) scroller.current?.setAttribute('data-lg-edge-bottom', String(frame.top + D.top + DRAWER.h - titles.height * (1 - drawer.shift)));
+    else scroller.current?.removeAttribute('data-lg-edge-bottom');
+  };
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!large || !el) return;
@@ -527,7 +595,7 @@ export function NavigationPage({title, titleDisplayMode = 'inline', trailing, to
     const ink = new Spring(titles.inline);
     let show = titleSprings(0).show;
     const inline = () => document.querySelector<HTMLElement>(`[data-lg-bars="${CSS.escape(pocket)}"] [data-lg-inline-title]`);
-    const write = () => { present(largeTitle.current, {opacity: titles.large}); present(inline(), inlinePresentation(titles.inline)); };
+    const write = () => { drawer.write(); present(inline(), inlinePresentation(titles.inline)); };
     const step = (now: number) => {
       t0 ??= now;
       const k = Math.min(1, (now - t0) / (LARGE.fade * 1000)), e = caEaseInOut(k), to = titles.collapsed ? 0 : 1;
@@ -544,8 +612,9 @@ export function NavigationPage({title, titleDisplayMode = 'inline', trailing, to
       if (at !== undefined) { if (lastAt !== null && at > lastAt) velocity = (top - lastTop) / (at - lastAt) * 1000; lastTop = top; lastAt = at; }
       const c = top >= LARGE.collapse, height = at === undefined ? titles.height : barHeight(top, interactive), shrunk = (height < BAR.large) !== (titles.height < BAR.large);
       titles.height = height;
-      const hit = document.querySelector<HTMLElement>(`[data-lg-bars="${CSS.escape(pocket)}"] [data-lg-nav-hit]`);
-      if (hit && hit.style.height !== `${height}px`) hit.style.height = `${height}px`;
+      const hit = document.querySelector<HTMLElement>(`[data-lg-bars="${CSS.escape(pocket)}"] [data-lg-nav-hit]`), hh = height + (navRef.current.hasSearch ? DRAWER.height : 0);
+      if (hit && hit.style.height !== `${hh}px` && !drawer.shift) hit.style.height = `${hh}px`;
+      host.place?.();
       if (shrunk && (c === titles.collapsed || !animate)) store.set(index, {...store.items.get(index)!, titles});
       if (c === titles.collapsed && animate) return;
       titles.collapsed = c;
@@ -564,6 +633,7 @@ export function NavigationPage({title, titleDisplayMode = 'inline', trailing, to
     let user = false;
     const onInput = () => { user = interactive = true; };
     const onEnd = () => {
+      if (el.dataset.lgPanning !== undefined) return;
       const y = el.scrollTop, snap = user && y > 0 && y < LARGE.collapse;
       if (snap) el.scrollTo({top: y <= LARGE.collapse / 2 ? 0 : LARGE.collapse, behavior: 'smooth'});
       user = false;
@@ -575,18 +645,20 @@ export function NavigationPage({title, titleDisplayMode = 'inline', trailing, to
     for (const e of inputs) el.addEventListener(e, onInput, {passive: true});
     return () => { remove(); el.removeEventListener('scroll', onScroll); el.removeEventListener('scrollend', onEnd); for (const e of inputs) el.removeEventListener(e, onInput); };
   }, [large]);
+  const hasLead = frame.leadInset != null || frame.leadVar != null;
+  const leadCSS = frame.leadVar ? `var(${frame.leadVar}, ${frame.leadInset ?? 0}px)` : `${frame.leadInset ?? 0}px`;
   return (
-    <ScrollView pocketId={pocket} edgeEffect={edgeEffect} scrollRef={setScroller} contentTop={large ? LARGE.top : undefined} background={background}>
+    <ScrollView pocketId={pocket} edgeEffect={edgeEffect} scrollRef={setScroller} contentTop={large ? contentTopNow() : contentTop ?? frame.contentTop} lumaLead={frame.leadInset} background={background}>
       {large ? (
-        <div style={{position: 'relative', paddingTop: LARGE.inset, paddingBottom: LARGE.bottom}}>
+        <div ref={content} style={{position: 'relative', paddingTop: LARGE.inset + dy + (searchProps ? DRAWER.height - up : 0), paddingBottom: LARGE.bottom, ...(hasLead ? {paddingLeft: leadCSS} : null)}}>
           { }
-          <GlassLayer ref={largeTitle} data-lg-group="" aria-hidden style={{position: 'absolute', left: 0, top: LARGE.top, width: '100%', height: LARGE.collapse, pointerEvents: 'none'}}>
-            <span className="lg-nav-title" role="heading" aria-level={1} style={{position: 'absolute', left: 16, top: 11 / 3, fontSize: 34, fontWeight: 700, lineHeight: `${122 / 3}px`,
+          <GlassLayer ref={largeTitle} data-lg-group="" aria-hidden style={{position: 'absolute', left: 0, top: LARGE.top + dy - up, width: '100%', height: LARGE.collapse, pointerEvents: 'none'}}>
+            <span className="lg-nav-title" role="heading" aria-level={1} style={{position: 'absolute', left: hasLead ? `calc(${leadCSS} + ${margin}px)` : margin, top: 11 / 3, fontSize: 34, fontWeight: 700, lineHeight: `${122 / 3}px`,
               whiteSpace: 'nowrap', color: scheme === 'dark' ? '#fff' : '#000'}}>{title}</span>
           </GlassLayer>
           {children}
         </div>
-      ) : children}
+      ) : hasLead ? <div style={{paddingLeft: leadCSS}}>{children}</div> : children}
     </ScrollView>
   );
 }
@@ -637,7 +709,7 @@ function NavigationBars({store, depths, depth, onBack, bar, barKey}: {store: Sto
       if (!it) return null;
       return (
         <div key={d} data-lg-bars={it.pocket} data-lg-bars-depth={d} {...(moving && d !== depth ? {inert: true} : {})}>
-          <NavigationBar title={it.title} titles={it.titles} back={d > 0} onBack={onBack} trailing={it.trailing} moving={moving} />
+          <NavigationBar title={it.title} titles={it.titles} back={d > 0} onBack={onBack} leading={it.leading} trailing={it.trailing} moving={moving} drawer={it.drawer} inline={it.inline} />
         </div>
       );
     })}
@@ -658,26 +730,37 @@ function asBar(el: ReactNode, page: number): ReactNode {
   return el;
 }
 
-const TITLE = {top: 62 + 35 / 3, height: 62 / 3};
+const TITLE = {line: 20.4, row: 44, gap: 8};
 const inlinePresentation = (shown: number) => ({opacity: Math.min(1, Math.max(0, shown)), y: TITLE_SPRING.drop * (1 - shown),
   blur: shown > 0 && shown < 1 ? TITLE_SPRING.blur * (1 - shown) : undefined});
 
-function NavigationBar({title, titles, back, onBack, trailing, moving}: {title?: string; titles?: Titles; back: boolean; onBack: () => void; trailing?: ReactNode; moving: boolean}) {
-  const shown = !titles || titles.collapsed, scheme = useGlassScheme();
+function NavigationBar({title, titles, back, onBack, leading, trailing, moving, drawer, inline}: {title?: string; titles?: Titles; back: boolean; onBack: () => void; leading?: ReactNode; trailing?: ReactNode; moving: boolean; drawer?: Drawer; inline?: SearchBarProps}) {
+  const shown = !titles || titles.collapsed, scheme = useGlassScheme(), dpr = useGlassDpr(), frame = useBarFrame(), top = frame.top;
+  const region = frame.title, hasLead = frame.leadInset != null || frame.leadVar != null, leadCSS = frame.leadVar ? `var(${frame.leadVar}, ${frame.leadInset ?? 0}px)` : `${frame.leadInset ?? 0}px`;
+  const titleRef = useRef<HTMLSpanElement>(null), [lead, setLead] = useState(false);
+  useLayoutEffect(() => {
+    const el = titleRef.current, bar = el?.closest('[data-lg-edge]');
+    if (!region || !el || !bar) return;
+    const slot = bar.querySelector<HTMLElement>('[data-lg-slot="trailing"]'), trail = slot && slot.offsetWidth ? (frame.leadInset ?? 0) + frame.side + slot.offsetLeft : Infinity;
+    setLead((frame.leadInset ?? 0) + region[0] + (el.parentElement!.offsetWidth + el.offsetWidth) / 2 > trail - TITLE.gap);
+  });
+  const Content = drawer ? 'div' : Fragment, contentProps = drawer ? {'data-lg-nav-content': '', 'data-lg-group': ''} : {};
   return (
-    <div data-lg-edge="top" {...(titles && titles.height < BAR.large ? {'data-lg-hard-bottom': String(BAR.top + BAR.inline)} : {})}>
+    <div data-lg-edge="top" {...(titles && titles.height < BAR.large ? {'data-lg-hard-bottom': String(top + BAR.inline)} : {})}>
       {
 }
-      {title || back || trailing ? <GlassLayer data-lg-nav-hit="" aria-hidden style={{position: 'absolute', left: 0, right: 0, top: BAR.top, height: titles ? titles.height : BAR.inline}} /> : null}
-      {title ? (<div data-lg-nav-title="" {...(moving ? {'data-lg-group': ''} : {})}>
-        <GlassLayer data-lg-inline-title="" data-lg-group="" {...(shown ? {'data-lg-floating': ''} : {})} data-lg-pocket-region={`${BAR.top} ${BAR.top + 44}`} aria-hidden
+      {title || back || leading || trailing || drawer || inline ? <GlassLayer data-lg-nav-hit="" aria-hidden style={{position: 'absolute', left: 0, right: 0, top, height: (titles ? titles.height : BAR.inline) + (drawer ? DRAWER.height : 0)}} /> : null}
+      {drawer && <div data-lg-nav-drawer="" {...(moving ? {'data-lg-group': ''} : {})}><DrawerSearchField {...drawer.props} host={drawer.host} large={!!titles} /></div>}
+      <Content {...contentProps}>
+      {title ? (() => { const h = Math.ceil(TITLE.line * dpr - 1e-9) / dpr, t = top + (TITLE.row - h) / 2, at = Math.floor(t); return (<div data-lg-nav-title="" {...(moving ? {'data-lg-group': ''} : {})}>
+        <GlassLayer data-lg-inline-title="" data-lg-group="" {...(shown ? {'data-lg-floating': ''} : {})} data-lg-pocket-region={`${top} ${top + 44}`} aria-hidden
           ref={(el) => { if (el && titles) present(el, inlinePresentation(titles.inline)); }}
-          style={{position: 'absolute', left: 0, right: 0, top: TITLE.top, height: TITLE.height, display: 'flex', justifyContent: 'center',
-          pointerEvents: 'none', color: `var(--lg-floating, ${scheme === 'dark' ? '#fff' : '#000'})`, fontSize: 17, fontWeight: 600, lineHeight: `${TITLE.height}px`, whiteSpace: 'nowrap'}}>
-          <span className="lg-nav-title" role="heading" aria-level={1}>{title}</span>
+          style={{position: 'absolute', left: hasLead ? `calc(${leadCSS} + ${region?.[0] ?? 0}px)` : (region?.[0] ?? 0), right: region?.[1] ?? 0, top: at, height: Math.ceil(t + h) - at, display: 'flex', justifyContent: lead ? 'flex-start' : 'center', alignItems: 'flex-start',
+          pointerEvents: 'none', color: `var(--lg-floating, ${scheme === 'dark' ? '#fff' : '#000'})`, fontSize: 17, fontWeight: 600, lineHeight: `${h}px`, whiteSpace: 'nowrap'}}>
+          <span ref={titleRef} className="lg-nav-title" role="heading" aria-level={1} style={{position: 'relative', top: t - at}}>{title}</span>
         </GlassLayer>
-      </div>) : null}
-      <TopBar>
+      </div>); })() : null}
+      <TopEdgeMarked.Provider value><TopBar top={top}>
         {back ? (
           <ToolbarGroup key="back" placement="leading" data-lg-nav-back="">
             {
@@ -685,8 +768,13 @@ function NavigationBar({title, titles, back, onBack, trailing, moving}: {title?:
             <ToolbarItem key="back" aria-label="Back" onClick={onBack} icon={<NamedIcon name="chevron.backward" size={17} variant="back" style={{left: -1 / 6, top: 1 / 6}} />} />
           </ToolbarGroup>
         ) : null}
+        {Children.map(leading, (c) => (isValidElement(c) ? cloneElement(c as ReactElement<{placement?: string}>, {placement: 'leading'}) : c))}
         {trailing}
-      </TopBar>
+        { }
+        {inline && trailing ? <ToolbarSpacer key="search-gap" /> : null}
+        {inline ? (({style: _s, keyboard: _k, ...props}) => <InlineSearchField key="search" {...props} />)(inline) : null}
+      </TopBar></TopEdgeMarked.Provider>
+      </Content>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 /// <reference types="@webgpu/types" preserve="true" />
-export {GlassRoot, GlassScreen, Glass, GlassContainer, GlassLayer, Vibrant, glassSupported, useGlassScheme, useGlassPlatform, useFrameScope,
+export {GlassRoot, Glass, GlassContainer, GlassLayer, GlassEdge, Vibrant, glassSupported, useGlassScheme, useGlassPlatform, useGlassSizeClass, useGlassIdiom, useFrameScope,
   IOS26_5, IOS26_5_TINTED, derivePlatform} from './react';
-export type {GlassRootProps, GlassProps, GlassContainerProps, IconSet, Platform} from './react';
+export type {GlassRootProps, GlassProps, GlassContainerProps, IconSet, Platform, SizeClass, Idiom} from './react';
 export type {GlassTint, Tone} from './palette';
 export {Button} from './button';
 export type {ButtonProps, ButtonSize, ButtonBorder} from './button';
@@ -14,15 +14,17 @@ export {Toggle} from './toggle';
 export type {ToggleProps} from './toggle';
 export {Picker} from './picker';
 export type {PickerProps, PickerOption} from './picker';
-export {TabView, Tab} from './tabView';
-export type {TabViewProps, TabProps} from './tabView';
+export {TabView, Tab, TabSection} from './tabView';
+export type {TabViewProps, TabProps, TabSectionProps} from './tabView';
+export {NavigationSplitView, SidebarList, SidebarSection, SidebarItem, BackgroundExtension, useSplitView} from './splitView';
+export type {NavigationSplitViewProps, ColumnWidth, SplitVisibility} from './splitView';
 export {ScrollView} from './scrollView';
 export {Sheet} from './sheet';
 export type {SheetProps, SheetDetent} from './sheet';
 export {Alert} from './alert';
 export type {AlertProps, AlertAction, AlertField} from './alert';
-export {ConfirmationDialog} from './popover';
-export type {ConfirmationDialogProps} from './popover';
+export {ConfirmationDialog, Popover} from './popover';
+export type {ConfirmationDialogProps, PopoverProps, PopoverArrowEdge, PopoverCompactAdaptation} from './popover';
 export {ContextMenu} from './contextMenu';
 export type {ContextMenuProps} from './contextMenu';
 export {EditMenu} from './editMenu';

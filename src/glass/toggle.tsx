@@ -1,6 +1,6 @@
 import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties} from 'react';
 import {Switch} from '@base-ui/react/switch';
-import {useGlassPlatform, useGlassScheme} from './react';
+import {useGlassDpr, useGlassPlatform, useGlassScheme, useTouchAction} from './react';
 import {commit, frameLoop} from './frame';
 import {type GlassTint, tintRGBA} from './palette';
 import {pixelsURL, supercircleField} from './supercircle';
@@ -84,7 +84,8 @@ export type ToggleProps = {
 
 /** A switch. A tap flips it; held or dragged, its knob lifts into a glass lens. Space and Enter flip it. */
 export function Toggle({checked, defaultChecked = false, onChange, tint = 'green', disabled = false, style, className, 'aria-label': label, name}: ToggleProps) {
-  const scheme = useGlassScheme(), dpr = typeof window === 'undefined' ? 3 : window.devicePixelRatio || 3, platform = useGlassPlatform();
+  const touch = useTouchAction();
+  const scheme = useGlassScheme(), dpr = useGlassDpr(), platform = useGlassPlatform();
   const [own, setOwn] = useState(defaultChecked), on = checked ?? own;
   const root = useRef<HTMLDivElement>(null);
   const [snap, setSnap] = useState<[number, number]>([0, 0]);
@@ -164,7 +165,8 @@ export function Toggle({checked, defaultChecked = false, onChange, tint = 'green
     clearTimeout(m.timer); recognize();
     m.touching = false;
     const t = clock(), v = e.type === 'pointercancel' ? on : m.pending;
-    show(v, t); aim(0, v ? ON_X : OFF_X, t); aim(1, MID_Y, t);
+    const settled = checked ?? v;
+    show(settled, t); aim(0, settled ? ON_X : OFF_X, t); aim(1, MID_Y, t);
     lens.release(); kick();
     set(v);
   };
@@ -174,7 +176,7 @@ export function Toggle({checked, defaultChecked = false, onChange, tint = 'green
 
   return (
     <Switch.Root ref={root} render={<div />} data-lg-ring="" checked={on} onCheckedChange={set} disabled={disabled} name={name} className={className} aria-label={label}
-      style={{position: 'relative', width: W, height: H, touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none', opacity: disabled ? 0.5 : undefined, '--lg-ring-right': `${TRACK_W - W}px`, ...style} as CSSProperties}
+      style={{position: 'relative', width: W, height: H, touchAction: touch, userSelect: 'none', WebkitUserSelect: 'none', opacity: disabled ? 0.5 : undefined, '--lg-ring-right': `${TRACK_W - W}px`, ...style} as CSSProperties}
       onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onLostPointerCapture={up}
       onClick={(e) => { if (e.detail !== 0) e.preventBaseUIHandler(); }}>
       { }

@@ -1,6 +1,6 @@
 import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties} from 'react';
 import {Slider as BaseSlider} from '@base-ui/react/slider';
-import {useGlassPlatform, useGlassScheme} from './react';
+import {useGlassDpr, useGlassPlatform, useGlassScheme, useTouchAction} from './react';
 import type {Platform} from './platform/types.ts';
 import {commit, frameLoop, frameNow} from './frame';
 import {type GlassTint, tintRGBA} from './palette';
@@ -14,11 +14,13 @@ export const sliderFill = (v: number, W: number) => { const f = clamp01(v), a = 
 const at = (x: number, y: number): CSSProperties => ({left: Math.floor(x), top: Math.floor(y), translate: `${x - Math.floor(x)}px ${y - Math.floor(y)}px`});
 const rubber = (r: number) => Math.sign(r) * 12 * (1 - 1 / (1 + (0.55 * Math.abs(r)) / 12));
 
-const thumbs = new Map<string, {url: string; x: number; y: number; w: number; h: number}>();
+const thumbs = new WeakMap<Platform, Map<number, {url: string; x: number; y: number; w: number; h: number}>>();
 function thumbImage(dpr: number, platform: Platform) {
-  const key = `${dpr} ${platform.build}`, known = thumbs.get(key); if (known) return known;
+  let byDpr = thumbs.get(platform);
+  if (!byDpr) thumbs.set(platform, byDpr = new Map());
+  const known = byDpr.get(dpr); if (known) return known;
   const r = restImage(THUMB_W, THUMB_H, dpr, true, platform), out = {url: pixelsURL(r.px, r.iw, r.ih), x: r.x / dpr, y: r.y / dpr, w: r.iw / dpr, h: r.ih / dpr};
-  thumbs.set(key, out);
+  byDpr.set(dpr, out);
   return out;
 }
 
@@ -100,9 +102,10 @@ export type SliderProps = {
 
 /** A slider from 0 to 1. Dragged, its thumb lifts into a glass lens. Keys: arrows, Page Up / Page Down, Home / End. */
 export function Slider({value: given, defaultValue = 0, onChange, tint = 'blue', disabled = false, step: by, ticks: marks, neutral, style, className, 'aria-label': label, name}: SliderProps) {
+  const touch = useTouchAction();
   const ticks = marks ?? (by && by > 0 ? Array.from({length: Math.floor(1 / by + 1e-9) + 1}, (_, i) => Math.min(1, i * by)) : null);
   const snapTo = (v: number) => (ticks?.length ? ticks.reduce((a, t) => (Math.abs(t - v) < Math.abs(a - v) ? t : a), ticks[0]) : v);
-  const scheme = useGlassScheme(), dpr = typeof window === 'undefined' ? 3 : window.devicePixelRatio || 3, platform = useGlassPlatform();
+  const scheme = useGlassScheme(), dpr = useGlassDpr(), platform = useGlassPlatform();
   const [own, setOwn] = useState(defaultValue), value = clamp01(given ?? own);
   const root = useRef<HTMLDivElement>(null), [W, setW] = useState(0);
   const drive = useRef({raw: value, touching: false, picked: false, start: [0, 0], startValue: value, pickup: [0, 0], id: -1, settle: null as Spring | null, loop: frameLoop(() => root.current), vel: panVelocity()});
@@ -192,7 +195,7 @@ export function Slider({value: given, defaultValue = 0, onChange, tint = 'blue',
   };
   return (
     <BaseSlider.Root ref={root} className={className} value={value} onValueChange={(v) => key(v as number)} min={0} max={1} step={ticks?.length ? 1e-6 : by && by > 0 ? by : 0.01} largeStep={0.1} disabled={disabled} name={name}
-      data-lg-ring="" style={{position: 'relative', height: H, touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none', opacity: disabled ? 0.5 : undefined, ...style} as CSSProperties}
+      data-lg-ring="" style={{position: 'relative', height: H, touchAction: touch, userSelect: 'none', WebkitUserSelect: 'none', opacity: disabled ? 0.5 : undefined, ...style} as CSSProperties}
       onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onLostPointerCapture={up}>
       <BaseSlider.Thumb aria-label={label} style={{position: 'absolute', left: thumbX, top: thumbY, width: THUMB_W, height: THUMB_H, pointerEvents: 'none', translate: 'none'}} />
       <div data-lg-exact="" style={{position: 'absolute', inset: 0, translate: `${snap[0]}px ${snap[1]}px`, pointerEvents: 'none'}}>

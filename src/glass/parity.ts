@@ -58,7 +58,8 @@ function paintedOrigin(el: Element, box: Element, b: DOMRect, ks: number) {
 const nativeSnap = (v: number, dpr: number) => Math.floor(v * dpr + .5 + dpr / 64);
 
 export function applyTextParity(root: HTMLElement, dpr: number, glyphs: GlyphMasks | null = null) {
-  const els = [...root.querySelectorAll('*')].filter(holdsText) as HTMLElement[];
+  const hostCanvas = root.parentElement;
+  const els = [...root.querySelectorAll('*')].filter((el) => el.closest('canvas') === hostCanvas && holdsText(el)) as HTMLElement[];
   const own = els.map((el) => PROPS.map((p) => el.style[p]));
   const frames: ([number, number] | null)[] = [];
   const masks = els.map((el) => {
@@ -109,7 +110,8 @@ export function applyTextParity(root: HTMLElement, dpr: number, glyphs: GlyphMas
       return 0;
     }
     const native = nativeSnap(top + offset + snapError(box)[1], dpr) + Math.round(size * ASCENT * dpr);
-    const chrome = (top + Math.floor(offset + .5) + Math.floor((line - ascent - descent) / 2) + ascent) * dpr;
+    const rel = s.position === 'relative' ? parseFloat(s.top) || 0 : 0;
+    const chrome = (top + Math.floor(offset - rel + .5) + rel + Math.floor((line - ascent - descent) / 2) + ascent) * dpr;
     return (native - Math.round(chrome)) / dpr;
   });
   els.forEach((el, k) => { el.style.translate = shifts[k] ? `0 ${shifts[k]}px` : ''; });

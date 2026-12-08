@@ -1,6 +1,6 @@
 import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties} from 'react';
 import {Dialog} from '@base-ui/react/dialog';
-import {Glass, GlassLayer, useGlassPage, useGlassScheme, Vibrant} from './react';
+import {Glass, GlassLayer, useGlassDpr, useGlassPage, useGlassScheme, useRootResize, Vibrant, useSafeArea} from './react';
 import {addTicker, commit, frameNow, present} from './frame';
 import {supercircleURL} from './supercircle';
 
@@ -49,19 +49,22 @@ export interface AlertProps {
 const W = 320, CORNER = 34, PAD = 30, INSET = 16, GAP = 8, ROW = 48, FIT = 124, SLIDE = 15;
 const FIELD = {top: 12, in: 15, row: 48, bottom: 4, radius: 24, text: 15, line: 1};
 const RESPONSE = 2 * Math.PI / Math.sqrt(522.3503149568596), FROM = 1.2, PRESS = .4;
+const DURATION = .404;
 const DIM = {light: .2, dark: .48};
 export const ALERT_INK = {light: {title: 'rgba(0, 0, 0, 1)', message: 'rgba(0, 0, 0, .55)', fill: 'rgba(0, 0, 0, .12)', label: '#000', red: 'rgb(255, 56, 60)', off: 'rgba(60, 60, 67, .3)', line: 'rgba(0, 0, 0, .25)', caret: 'rgb(0, 136, 255)'},
   dark: {title: 'rgba(255, 255, 255, .95)', message: 'rgba(255, 255, 255, .6)', fill: 'rgba(255, 255, 255, .11)', label: '#fff', red: 'rgb(255, 66, 69)', off: 'rgba(235, 235, 245, .3)', line: 'rgba(255, 255, 255, .15)', caret: 'rgb(0, 145, 255)'}};
 const critical = (t: number) => { const w = 2 * Math.PI / RESPONSE; return t <= 0 ? 0 : 1 - (1 + w * t) * Math.exp(-w * t); };
 
 /** A modal alert of glass at the screen's centre: a title, a message, optional text fields and buttons. Focus stays in it while open. */
-export function Alert({open, onOpenChange, title, message, actions = [{label: 'OK'}], fields = [], safeArea = [62, 0, 34, 0]}: AlertProps) {
-  const page = useGlassPage(), scheme = useGlassScheme(), ink = ALERT_INK[scheme];
+export function Alert({open, onOpenChange, title, message, actions = [{label: 'OK'}], fields = [], safeArea: safeAreaGiven}: AlertProps) {
+  const safeArea = useSafeArea(safeAreaGiven);
+  const page = useGlassPage(), scheme = useGlassScheme(), dpr = useGlassDpr(), ink = ALERT_INK[scheme];
   const [shown, setShown] = useState(false), [, poke] = useState(0);
   const [stacked, setStacked] = useState(false);
   const box = useRef<HTMLDivElement | null>(null), dim = useRef<HTMLDivElement | null>(null);
   const st = useRef({from: 0, to: 0, at: 0, scale: FROM, closing: false, off: () => {}, chosen: null as AlertAction | null}).current;
   useEffect(() => { poke((n) => n + 1); }, []);
+  useRootResize(shown, () => poke((n) => n + 1));
   useEffect(() => () => st.off(), [st]);
 
   const order = actions.map((a, i) => ({a, i}));
@@ -72,7 +75,7 @@ export function Alert({open, onOpenChange, title, message, actions = [{label: 'O
   const run = () => {
     st.off();
     st.off = addTicker((now) => {
-      const t = (now - st.at) / 1000, p = critical(t), o = st.from + (st.to - st.from) * p, done = t > 1.2;
+      const t = (now - st.at) / 1000, p = critical(t), o = st.from + (st.to - st.from) * p, done = t > DURATION;
       const s = st.closing ? 1 : FROM + (1 - FROM) * p;
       present(box.current, {opacity: done && st.to === 1 ? undefined : o, scale: done || s === 1 ? undefined : [s, s]});
       present(dim.current, {opacity: done && st.to === 1 ? undefined : o});
@@ -127,7 +130,7 @@ export function Alert({open, onOpenChange, title, message, actions = [{label: 'O
     const fieldsTop = headerH + FIELD.top, bodyH = fields.length ? FIELD.top + fields.length * FIELD.row + FIELD.bottom : 0;
     const H = headerH + bodyH + actionsH, top = Math.round(((safeArea[0] + screenH - safeArea[2]) / 2 - H / 2) * 3) / 3;
     const bw = side ? (W - 2 * INSET - GAP) / 2 : W - 2 * INSET;
-    const fill = capsuleFill;
+    const fill = (w: number) => capsuleFill(w, dpr);
     return (
       <div data-lg-alert-root="" style={{position: 'absolute', inset: 0}}>
         <GlassLayer ref={dim} data-lg-group="" style={{position: 'absolute', inset: 0, background: `rgba(0, 0, 0, ${DIM[scheme]})`}} />
@@ -142,7 +145,7 @@ export function Alert({open, onOpenChange, title, message, actions = [{label: 'O
             </div>
             {message && <Dialog.Description render={<div />} style={{position: 'absolute', left: PAD, top: 49.67, width: W - 2 * PAD, fontSize: 15, lineHeight: lines === 1 ? '18px' : '19px', color: ink.message}}>{message}</Dialog.Description>}
             {fields.length > 0 && <div style={{position: 'absolute', left: FIELD.in, top: fieldsTop, width: W - 2 * FIELD.in, height: fields.length * FIELD.row,
-              background: ink.fill, ...fieldGroup(W - 2 * FIELD.in, fields.length * FIELD.row)}} />}
+              background: ink.fill, ...fieldGroup(W - 2 * FIELD.in, fields.length * FIELD.row, dpr)}} />}
             {fields.map((f, k) => (
               <div key={k} data-lg-alert-field={k} style={{position: 'absolute', left: FIELD.in, top: fieldsTop + k * FIELD.row, width: W - 2 * FIELD.in, height: FIELD.row}}>
                 {k < fields.length - 1 && <div style={{position: 'absolute', left: FIELD.text, right: FIELD.text, bottom: 0, height: FIELD.line, background: ink.line}} />}
@@ -178,8 +181,8 @@ export function Alert({open, onOpenChange, title, message, actions = [{label: 'O
   }
 }
 
-export function capsuleFill(w: number): CSSProperties {
-  const u = supercircleURL(w, ROW, ROW / 2, window.devicePixelRatio || 1);
+export function capsuleFill(w: number, dpr = window.devicePixelRatio || 1): CSSProperties {
+  const u = supercircleURL(w, ROW, ROW / 2, dpr);
   return {WebkitMask: `url(${u}) 0 0 / 100% 100%`, mask: `url(${u}) 0 0 / 100% 100%`};
 }
 
@@ -218,8 +221,8 @@ export function useActionPress(box: {current: HTMLElement | null}, actions: Aler
   return {pressed, handlers: {onPointerDown: down, onPointerMove: move, onPointerUp: up, onPointerCancel: up, onLostPointerCapture: up}};
 }
 
-function fieldGroup(w: number, h: number): CSSProperties {
-  const u = supercircleURL(w, h, FIELD.radius, window.devicePixelRatio || 1);
+function fieldGroup(w: number, h: number, dpr = window.devicePixelRatio || 1): CSSProperties {
+  const u = supercircleURL(w, h, FIELD.radius, dpr);
   return {WebkitMask: `url(${u}) 0 0 / 100% 100%`, mask: `url(${u}) 0 0 / 100% 100%`};
 }
 

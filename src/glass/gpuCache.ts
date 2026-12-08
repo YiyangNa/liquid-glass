@@ -62,7 +62,6 @@ export function uniformPool(device: GPUDevice) {
   return {
     take(size: number) {
       const kept = free.get(size)?.pop()?.buffer;
-      if (kept) device.queue.writeBuffer(kept, 0, new Uint8Array(size));
       const b = kept ?? device.createBuffer({size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
       used.push(b);
       return b;

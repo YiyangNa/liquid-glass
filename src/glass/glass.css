@@ -1,4 +1,10 @@
 @layer liquid-glass {
+  .lg-canvas {
+    contain: size;
+    contain-intrinsic-size: 300px 150px;
+    aspect-ratio: 2 / 1;
+  }
+
   [data-lg-ring]:not([data-lg-ring='inside']):is(:focus-visible, :has(:focus-visible))::after {
     content: '';
     position: absolute;

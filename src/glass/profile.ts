@@ -1,7 +1,44 @@
 
 type Stat = {gpu: number; passes: number; invalid: number; cpu: number};
 type Slot = {set: GPUQuerySet; resolve: GPUBuffer; read: GPUBuffer; busy: boolean};
+type FrameRec = {batch: number; gpu: number | null; cpu: number};
 const CAPACITY = 1024;
+
+const activeProfilers = new Set<FrameProfiler>();
+let currentBatch = 0, batchOpen = false;
+function nextBatch() {
+  if (!batchOpen) { batchOpen = true; currentBatch++; setTimeout(() => { batchOpen = false; }, 0); }
+  return currentBatch;
+}
+
+function reportAll() {
+  const batches = new Map<number, {gpu: number; timed: boolean; cpu: number}>();
+  const stats = new Map<string, Stat>();
+  let timestamps = false, untimedPasses = 0;
+  for (const p of activeProfilers) {
+    const snap = p.snapshot();
+    timestamps ||= snap.timestamps;
+    untimedPasses += snap.untimed;
+    for (const f of snap.frames) {
+      let b = batches.get(f.batch);
+      if (!b) batches.set(f.batch, b = {gpu: 0, timed: false, cpu: 0});
+      b.cpu += f.cpu;
+      if (f.gpu !== null) { b.gpu += f.gpu; b.timed = true; }
+    }
+    for (const [k, s] of snap.stats) {
+      let t = stats.get(k);
+      if (!t) stats.set(k, t = {gpu: 0, passes: 0, invalid: 0, cpu: 0});
+      t.gpu += s.gpu; t.passes += s.passes; t.invalid += s.invalid; t.cpu += s.cpu;
+    }
+  }
+  const all = [...batches.values()], gpuFrames = all.filter((b) => b.timed).map((b) => b.gpu);
+  const n = Math.max(1, gpuFrames.length), m = Math.max(1, all.length);
+  const q = (a: number[], p: number) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return +s[Math.min(s.length - 1, Math.floor(p * s.length))].toFixed(3); };
+  const stages = Object.fromEntries([...stats].sort((a, b) => b[1].gpu - a[1].gpu).map(([k, s]) => [k, {
+    gpu: +(s.gpu / n).toFixed(3), passes: +(s.passes / n).toFixed(1), invalid: +(s.invalid / n).toFixed(1), cpu: +(s.cpu / m).toFixed(3)}]));
+  return {frames: all.length, timedFrames: gpuFrames.length, timestamps, untimedPasses,
+    gpuSpan: {median: q(gpuFrames, .5), p90: q(gpuFrames, .9)}, cpu: {median: q(all.map((b) => b.cpu), .5), p90: q(all.map((b) => b.cpu), .9)}, stages};
+}
 
 export class FrameProfiler {
   private on = false;
@@ -13,15 +50,20 @@ export class FrameProfiler {
   private details: string[] = [];
   private slots: Slot[] = [];
   private stats = new Map<string, Stat>();
-  private frames: {gpu: number | null; cpu: number}[] = [];
+  private frames: FrameRec[] = [];
   private untimed = 0;
-  private record: {gpu: number | null; cpu: number} | null = null;
+  private record: FrameRec | null = null;
 
   constructor(private device: GPUDevice, private timestamps: boolean) {
+    activeProfilers.add(this);
     const w = window as unknown as {__glassProfileReport?: () => unknown; __glassProfileReset?: () => void};
-    w.__glassProfileReport = () => this.report();
-    w.__glassProfileReset = () => { this.stats.clear(); this.frames = []; this.untimed = 0; };
+    w.__glassProfileReport = reportAll;
+    w.__glassProfileReset = () => { for (const p of activeProfilers) p.reset(); };
   }
+
+  reset() { this.stats.clear(); this.frames = []; this.untimed = 0; }
+  destroy() { activeProfilers.delete(this); }
+  snapshot() { return {frames: this.frames, stats: this.stats, timestamps: this.timestamps, untimed: this.untimed}; }
 
   private get wanted() { return !!(window as unknown as {__glassProfile?: boolean}).__glassProfile; }
   private stat(label: string) { let s = this.stats.get(label); if (!s) this.stats.set(label, s = {gpu: 0, passes: 0, invalid: 0, cpu: 0}); return s; }
@@ -33,7 +75,7 @@ export class FrameProfiler {
     this.label = 'prepare';
     this.labels = [];
     this.details = [];
-    this.record = {gpu: null, cpu: 0};
+    this.record = {batch: nextBatch(), gpu: null, cpu: 0};
     this.slot = this.timestamps ? this.slots.find((s) => !s.busy) ?? (this.slots.length < 4 ? this.newSlot() : null) : null;
   }
 

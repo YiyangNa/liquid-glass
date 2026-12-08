@@ -17,9 +17,11 @@ export function springAt(s: LensSpring, t: number) {
   return {value: s.target + e * p, velocity: e * (-z * w * p + wd * (-a * sn + b * c))};
 }
 export type RestImage = {px: Uint8ClampedArray; iw: number; ih: number; x: number; y: number};
-const rests = new Map<string, RestImage>();
+const rests = new WeakMap<Platform, Map<string, RestImage>>();
 export function restImage(W: number, H: number, dpr: number, shadow: boolean, p: Platform = IOS26_5): RestImage {
-  const key = `${W} ${H} ${dpr} ${shadow} ${p.build}`, known = rests.get(key); if (known) return known;
+  let byKey = rests.get(p);
+  if (!byKey) rests.set(p, byKey = new Map());
+  const key = `${W} ${H} ${dpr} ${shadow}`, known = byKey.get(key); if (known) return known;
   const whole = (n: number) => (Number.isInteger(dpr) ? Math.ceil(n / dpr) * dpr : n);
   let out: RestImage;
   if (!shadow) {
@@ -47,7 +49,7 @@ export function restImage(W: number, H: number, dpr: number, shadow: boolean, p:
     }
     out = {px, iw, ih, x: IX, y: IY};
   }
-  rests.set(key, out); if (rests.size > 64) rests.delete(rests.keys().next().value!);
+  byKey.set(key, out); if (byKey.size > 64) byKey.delete(byKey.keys().next().value!);
   return out;
 }
 

@@ -1,4 +1,4 @@
-import {createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type HTMLAttributes, type PointerEvent as ReactPointerEvent, type ReactNode, type Ref, type RefObject} from 'react';
+import {createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type HTMLAttributes, type PointerEvent as ReactPointerEvent, type ReactNode, type Ref, type RefObject} from 'react';
 import {applyTextParity, type GlyphMasks} from './parity';
 import {GlassRenderer, htmlInCanvasSupported, layoutBox, type GlassContainerRecord, type GlassMotion, type GlassRecord} from './renderer';
 import {containerMorph, Morph, type ContainerAnimation, type Entry, type MorphHost, type MorphSettings, type Place} from './morph';
@@ -21,6 +21,7 @@ class Registry {
   relayout: (() => void) | null = null;
   parityGlyphs = false;
   glasses = (): GlassRecord[] => [...this.records];
+  resizeListeners = new Set<() => void>();
 }
 
 /** Named bitmap icons for `<GlassRoot iconSet>`: each entry a mask image (`file`, served under `base`) with its frame in CSS px, keyed `symbol:<name>|<size>` or `symbol:<name>|<size>|<variant>`; `scale` is the device px per CSS px the images were made at. */
@@ -28,10 +29,28 @@ export interface IconSet {
   base: string;
   scale: number;
   entries: Record<string, {file: string; frame: [number, number]; layer?: [number, number]; size: [number, number]; titleOffset?: number; lone?: [number, number]; shapes?: {x: number; y: number; rule: string; d: string}[];
-    center?: number}>;
+    center?: number;
+    scale?: number}>;
 }
 
-const Ctx = createContext<{registry: Registry; iconSet: IconSet | null} | null>(null);
+const RegistryCtx = createContext<Registry | null>(null);
+const EnvCtx = createContext<{dark: boolean; platform: Platform; iconSet: IconSet | null; dpr: number} | null>(null);
+
+function subscribeDpr(onChange: () => void) {
+  if (typeof window === 'undefined') return () => {};
+  let mq: MediaQueryList | null = null;
+  const watch = () => {
+    mq?.removeEventListener('change', onMq);
+    mq = typeof matchMedia === 'function' ? matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`) : null;
+    mq?.addEventListener('change', onMq);
+  };
+  const onMq = () => { watch(); onChange(); };
+  watch();
+  addEventListener('resize', onChange);
+  return () => { mq?.removeEventListener('change', onMq); removeEventListener('resize', onChange); };
+}
+const readDpr = () => (typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 3);
+const serverDpr = () => 3;
 const drawable = {drawable: ''} as Record<string, string>;
 
 const cssVars = (scheme: 'light' | 'dark') => Object.entries(paletteVars(scheme)).map(([k, v]) => `${k}:${v}`).join(';');
@@ -63,6 +82,55 @@ export interface GlassRootProps {
   platform?: Platform;
   /** Called once, when the root has drawn its first frame (its page and glass on screen): the moment to take away a loading screen. Not called where the glass can't run (`unsupported`). */
   onFirstFrame?: () => void;
+  /** SwiftUI's horizontal size class: 'compact' (a phone's: a tab bar at the bottom, a sheet attached to the bottom edge) or 'regular' (an iPad's: a tab bar at the top, a sheet floating as a form). Default from the root's own width, regular from 668 CSS px (as an iPad window's); nested roots inherit their parent's. */
+  horizontalSizeClass?: SizeClass;
+  /** Continuous corner radius in CSS px for a nested `<GlassRoot>` (`number` for all four corners or `[tl, tr, br, bl]`): composited into its enclosing `<GlassRoot>` with continuous (superellipse) corners. */
+  radius?: number | [number, number, number, number];
+  /** The device's metrics, switchable as `dark` and `platform` are: 'phone' (default: an iPhone's) or 'pad' (an iPad's: bars 10 from the edges and
+   *  44 high, the push card's corners 30, menus 224 wide with 38 pt rows, the confirmation popover 288 wide, a context menu's placement and dim, the
+   *  presentations' default safe area, a page's search field in its navigation bar). Independent of the size class, which follows the width: a narrow iPad window is compact with the iPad's
+   *  metrics. Nested roots inherit their parent's. */
+  idiom?: Idiom;
+}
+
+/** The device whose metrics a root uses (`<GlassRoot idiom>`): UIKit's user interface idiom. */
+export type Idiom = 'phone' | 'pad';
+const IdiomCtx = createContext<Idiom>('phone');
+/** The enclosing `<GlassRoot>`'s idiom ('phone' outside one). */
+export function useGlassIdiom(): Idiom {
+  return useContext(IdiomCtx);
+}
+export const SAFE_AREA: Record<Idiom, [number, number, number, number]> = {phone: [62, 0, 34, 0], pad: [0, 0, 25, 0]};
+export function useSafeArea(given?: [number, number, number, number]): [number, number, number, number] {
+  return given ?? SAFE_AREA[useContext(IdiomCtx)];
+}
+
+const TouchCtx = createContext<'none' | 'pan-y'>('none');
+export const TouchPan = TouchCtx.Provider;
+export const useTouchAction = () => useContext(TouchCtx);
+
+/** A horizontal size class (`<GlassRoot horizontalSizeClass>`). */
+export type SizeClass = 'compact' | 'regular';
+const SizeClassCtx = createContext<SizeClass>('regular');
+export const REGULAR_WIDTH = 668;
+const sizeClassOf = (w: number): SizeClass => (w >= REGULAR_WIDTH ? 'regular' : 'compact');
+/** The horizontal size class of the enclosing `<GlassRoot>` ('regular' outside one). */
+export function useGlassSizeClass(): SizeClass {
+  return useContext(SizeClassCtx);
+}
+export function useRootResize(active: boolean, onResize: () => void) {
+  const registry = useContext(RegistryCtx), cb = useRef(onResize);
+  cb.current = onResize;
+  useLayoutEffect(() => {
+    if (!active || !registry) return;
+    const fn = () => cb.current();
+    registry.resizeListeners.add(fn);
+    return () => { registry.resizeListeners.delete(fn); };
+  }, [active, registry]);
+}
+export function useCrossfadeResize() {
+  const registry = useContext(RegistryCtx);
+  return useCallback((durationMs = 100) => { registry?.renderer?.crossfadeResize(durationMs); }, [registry]);
 }
 
 /** Whether this browser can draw the glass (HTML-in-Canvas and WebGPU). A supported browser can still fail to get a GPU device: `<GlassRoot unsupported>` covers both. False on a server. */
@@ -71,9 +139,18 @@ export const glassSupported = htmlInCanvasSupported;
 const noSubscription = () => () => {};
 const onClient = () => true, onServer = () => false;
 
-/** The root of a page with glass: a canvas the size of the page that the browser draws the page into (HTML-in-Canvas), every `<Glass>` inside drawn over it by WebGPU. Wrap the page in one. Renders on the client only: on a server, and in the hydration's first pass, an empty box with its `className` and `style`. */
+/** The root of a page (or an embedded screen, when nested inside another `<GlassRoot>`) with glass: a canvas the size of its box that the browser draws the subtree into (HTML-in-Canvas), every `<Glass>` inside drawn over it by WebGPU. Nested `<GlassRoot>`s render offscreen on the shared GPUDevice and are composited directly by their parent root, isolating layout, caching, portals and appearance. Renders on the client only: on a server, and in the hydration's first pass, an empty box with its `className` and `style`. */
 export function GlassRoot(props: GlassRootProps) {
-  const {children, style, className, dark = false, parity = false, iconSet, unsupported = null, platform = IOS26_5, onFirstFrame} = props;
+  const parentRegistry = useContext(RegistryCtx), parentEnv = useContext(EnvCtx), inheritedSizeClass = useContext(SizeClassCtx), inheritedIdiom = useContext(IdiomCtx);
+  const {children, style, className, parity = false, unsupported = null, onFirstFrame, radius} = props;
+  const dark = props.dark ?? parentEnv?.dark ?? false;
+  const platform = props.platform ?? parentEnv?.platform ?? IOS26_5;
+  const iconSet = props.iconSet ?? parentEnv?.iconSet ?? null;
+  const ownDpr = useSyncExternalStore(parentEnv ? noSubscription : subscribeDpr, readDpr, serverDpr);
+  const dpr = parentEnv?.dpr ?? ownDpr;
+  const [ownClass, setOwnClass] = useState<SizeClass>(() => sizeClassOf(typeof style?.width === 'number' ? style.width : typeof innerWidth === 'number' ? innerWidth : 1024));
+  const horizontalSizeClass = props.horizontalSizeClass ?? (parentRegistry ? inheritedSizeClass : ownClass);
+  const idiom = props.idiom ?? inheritedIdiom;
   const firstFrame = useRef(onFirstFrame);
   firstFrame.current = onFirstFrame;
   const [registry] = useState(() => new Registry());
@@ -83,6 +160,18 @@ export function GlassRoot(props: GlassRootProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   registry.dark = dark;
   registry.platform = platform;
+  const envValue = useMemo(() => ({dark, platform, iconSet, dpr}), [dark, platform, iconSet, dpr]);
+
+  useLayoutEffect(() => {
+    if (!parentRegistry || failed || !isClient) return;
+    const r: GlassRecord = {el: canvasRef.current!, kind: 'root', child: () => registry.renderer, radius: 0, variant: 'regular', interactive: false};
+    parentRegistry.records.add(r);
+    parentRegistry.invalidate();
+    return () => {
+      parentRegistry.records.delete(r);
+      parentRegistry.invalidate();
+    };
+  }, [parentRegistry, failed, isClient, registry]);
 
   useLayoutEffect(() => {
     registry.root = rootRef.current;
@@ -91,17 +180,30 @@ export function GlassRoot(props: GlassRootProps) {
     canvas.setAttribute('layoutsubtree', '');
     canvas.setAttribute('content', 'drawable');
     let cancelled = false;
-    GlassRenderer.create(canvas, {root: () => registry.root, glasses: registry.glasses, dark: () => registry.dark, platform: () => registry.platform, placed: () => registry.relayout?.(), drawn: () => firstFrame.current?.()})
+    GlassRenderer.create(canvas, {
+      root: () => registry.root, glasses: registry.glasses, dark: () => registry.dark, platform: () => registry.platform,
+      placed: () => registry.relayout?.(), drawn: () => firstFrame.current?.(),
+      nested: parentRegistry ? {onRender: () => parentRegistry.invalidate()} : undefined,
+    })
       .then((r) => {
         if (cancelled) return r.destroy();
         registry.renderer = r;
         r.invalidate();
+        parentRegistry?.invalidate();
       })
       .catch((error) => {
         console.error('[glass] no renderer:', error);
         if (!cancelled) setFailed(true);
       });
-    const ro = new ResizeObserver(() => registry.invalidate());
+    let lastW = canvas.offsetWidth, lastH = canvas.offsetHeight;
+    const sized = () => setOwnClass(sizeClassOf(canvas.offsetWidth));
+    sized();
+    const ro = new ResizeObserver(() => {
+      sized();
+      const w = canvas.offsetWidth, h = canvas.offsetHeight;
+      if (w !== lastW || h !== lastH) { lastW = w; lastH = h; for (const fn of registry.resizeListeners) fn(); }
+      registry.invalidate();
+    });
     ro.observe(canvas);
     return () => {
       cancelled = true;
@@ -109,9 +211,9 @@ export function GlassRoot(props: GlassRootProps) {
       registry.renderer?.destroy();
       registry.renderer = null;
     };
-  }, [failed, isClient, registry]);
+  }, [failed, isClient, registry, parentRegistry]);
 
-  useEffect(() => registry.invalidate(), [dark, platform, registry]);
+  useLayoutEffect(() => registry.invalidate(), [dark, platform, dpr, registry]);
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (!parity || !root) return;
@@ -141,76 +243,76 @@ export function GlassRoot(props: GlassRootProps) {
   injectPaletteStyle();
   if (failed) return <>{unsupported}</>;
 
+  const clipRound = radius === undefined ? undefined : Array.isArray(radius) ? radius.join(' ') : `${radius} ${radius} ${radius} ${radius}`;
   const page = (
     <div ref={rootRef} {...drawable} className={className} style={{position: 'relative', width: '100%', height: '100%', overflow: 'hidden', '--lg-focus-ring': `rgb(${platform.palette.systemColors.blue[dark ? 'dark' : 'light'].join(' ')})`} as CSSProperties}>
-      {children}
+      <IdiomCtx.Provider value={idiom}><SizeClassCtx.Provider value={horizontalSizeClass}>{children}</SizeClassCtx.Provider></IdiomCtx.Provider>
     </div>
   );
   return (
-    <Ctx.Provider value={{registry, iconSet: iconSet ?? null}}>
-      <canvas ref={canvasRef} style={{display: 'block', ...style}}>
-        {page}
-      </canvas>
-    </Ctx.Provider>
+    <RegistryCtx.Provider value={registry}>
+      <EnvCtx.Provider value={envValue}>
+        <canvas ref={canvasRef} {...(parentRegistry ? drawable : undefined)} data-lg-clip-round={clipRound} className="lg-canvas" style={{display: 'block', ...style}}>
+          {page}
+        </canvas>
+      </EnvCtx.Provider>
+    </RegistryCtx.Provider>
   );
 }
 
 export function useLayoutChanged(): () => void {
-  const ctx = useContext(Ctx);
-  return () => ctx?.registry.relayout?.();
+  const registry = useContext(RegistryCtx);
+  return () => registry?.relayout?.();
 }
 
 export function useGlassPage(): () => HTMLElement | null {
-  const ctx = useContext(Ctx), screen = useContext(ScreenCtx);
-  return () => screen?.current ?? ctx?.registry.root ?? null;
+  const registry = useContext(RegistryCtx);
+  return () => registry?.root ?? null;
 }
 
-const ScreenCtx = createContext<RefObject<HTMLDivElement | null> | null>(null);
-/** A screen inside the page (a device in a web page): menus, sheets, alerts and dialogs inside it present within it and size themselves by it. A positioned box that clips. */
-export function GlassScreen({children, style, className}: {children?: ReactNode; style?: CSSProperties; className?: string}) {
-  const ref = useRef<HTMLDivElement>(null);
-  return <ScreenCtx.Provider value={ref}><div ref={ref} className={className} style={{position: 'relative', overflow: 'hidden', ...style}}>{children}</div></ScreenCtx.Provider>;
-}
 /** The enclosing `<GlassRoot>`'s appearance. */
 export function useGlassScheme(): 'light' | 'dark' {
-  return useContext(Ctx)?.registry.dark ? 'dark' : 'light';
+  return useContext(EnvCtx)?.dark ? 'dark' : 'light';
 }
 /** The enclosing `<GlassRoot>`'s platform (`IOS26_5` outside one). */
 export function useGlassPlatform(): Platform {
-  return useContext(Ctx)?.registry.platform ?? IOS26_5;
+  return useContext(EnvCtx)?.platform ?? IOS26_5;
+}
+export function useGlassDpr(): number {
+  return useContext(EnvCtx)?.dpr ?? readDpr();
 }
 export function useParityGlyphs(): () => boolean {
-  const ctx = useContext(Ctx);
-  return () => !!ctx?.registry.parityGlyphs;
+  const registry = useContext(RegistryCtx);
+  return () => !!registry?.parityGlyphs;
 }
 
 export function useGlassPose(): (el: Element | null) => GlassRecord['pose'] | undefined {
-  const ctx = useContext(Ctx);
-  return (el) => { if (el) for (const r of ctx?.registry.records ?? []) if (r.el === el) return r.pose; return undefined; };
+  const registry = useContext(RegistryCtx);
+  return (el) => { if (el) for (const r of registry?.records ?? []) if (r.el === el) return r.pose; return undefined; };
 }
 
 export function useGlassMotion(): (el: Element | null) => GlassMotion | undefined {
-  const ctx = useContext(Ctx);
-  return (el) => { if (el) for (const r of ctx?.registry.records ?? []) if (r.el === el) return r.motion; return undefined; };
+  const registry = useContext(RegistryCtx);
+  return (el) => { if (el) for (const r of registry?.records ?? []) if (r.el === el) return r.motion; return undefined; };
 }
 
 export function useGlassFlexReset(): (el: Element | null) => GlassRecord['pose'] | undefined {
-  const ctx = useContext(Ctx);
+  const registry = useContext(RegistryCtx);
   return (el) => {
-    if (el) for (const r of ctx?.registry.records ?? []) if (r.el === el) { const p = r.pose; r.flex = undefined; r.pose = undefined; ctx?.registry.invalidate(); return p; }
+    if (el) for (const r of registry?.records ?? []) if (r.el === el) { const p = r.pose; r.flex = undefined; r.pose = undefined; registry?.invalidate(); return p; }
     return undefined;
   };
 }
 
 /** A getter for the root element this component draws in (null before it mounts). */
 export function useFrameScope(): () => Element | null {
-  const ctx = useContext(Ctx);
-  return () => ctx?.registry.root ?? null;
+  const registry = useContext(RegistryCtx);
+  return () => registry?.root ?? null;
 }
 
 export function useGlassInvalidate(): () => void {
-  const ctx = useContext(Ctx);
-  return () => ctx?.registry.invalidate();
+  const registry = useContext(RegistryCtx);
+  return () => registry?.invalidate();
 }
 
 const ContainerCtx = createContext<(GlassContainerRecord & {morph?: Morph; touch?: () => void}) | null>(null);
@@ -257,11 +359,11 @@ export interface GlassContainerProps {
 /** Draws its `<Glass>` members as one glass: one backdrop, one adaptive material, their shapes smoothly merged where they come close. It adds no DOM: members keep their own CSS layout. Regular and clear members form separate glasses. */
 export function GlassContainer(props: GlassContainerProps) {
   const {spacing = 8, animation = 'default', settings, backdrop, live, children} = props;
-  const ctx = useContext(Ctx);
+  const registry = useContext(RegistryCtx);
   const [record] = useState<GlassContainerRecord & {morph?: Morph; touch?: () => void}>(() => {
     const r: GlassContainerRecord & {morph?: Morph; touch?: () => void} = {spacing};
-    if (animation !== null && ctx) {
-      const m: Morph = r.morph = new Morph(containerHost(ctx.registry, (): Morph => m), settings ?? containerMorph(spacing));
+    if (animation !== null && registry) {
+      const m: Morph = r.morph = new Morph(containerHost(registry, (): Morph => m), settings ?? containerMorph(spacing));
       let queued = false;
       r.touch = () => { if (queued || m.dead) return; queued = true; queueMicrotask(() => { queued = false; m.change(); }); };
     }
@@ -284,7 +386,7 @@ export function GlassContainer(props: GlassContainerProps) {
     record.backdrop = backdrop?.current ?? null;
     record.touch?.();
     const now = JSON.stringify([record.spacing, record.gaussian, record.material, record.scheme, record.copies]);
-    if (now !== seen.current.values || record.backdrop !== seen.current.backdrop) { seen.current = {values: now, backdrop: record.backdrop}; ctx?.registry.invalidate(); }
+    if (now !== seen.current.values || record.backdrop !== seen.current.backdrop) { seen.current = {values: now, backdrop: record.backdrop}; registry?.invalidate(); }
   });
   useLayoutEffect(() => () => { if (record.morph) record.morph.dead = true; }, [record]);
   return <ContainerCtx.Provider value={record}>{children}</ContainerCtx.Provider>;
@@ -352,10 +454,9 @@ export function forwardCapturedClick(e: React.MouseEvent<HTMLElement>, from: Ele
 /** A piece of glass inside `<GlassRoot>`: lay it out with CSS like any element; it refracts, blurs and tints what is drawn behind it, and its children draw on top of it. */
 export function Glass(props: GlassProps) {
   const {radius = 'capsule', bottomRadius, shape, tracksLuma, snap, corner = 'continuous', variant = 'regular', interactive = false, tint, prominent = false, disabled = false, bar = false, flex, shapeOnly, lens, union, motion: given, glassId, namespace, transition = 'matchedGeometry', style, className, children, onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onLostPointerCapture, ref: outer, ...rest} = props;
-  const ctx = useContext(Ctx);
-  if (!ctx) throw new Error('<Glass> must be inside <GlassRoot>');
-  const {registry} = ctx;
-  const container = useContext(ContainerCtx);
+  const registry = useContext(RegistryCtx);
+  if (!registry) throw new Error('<Glass> must be inside <GlassRoot>');
+  const container = useContext(ContainerCtx), touchAction = useTouchAction();
   if (union !== undefined && !container) console.warn('[glass] `union` needs a <GlassContainer>; ignored');
   const ref = useRef<HTMLDivElement | null>(null);
   const setRef = useCallback((el: HTMLDivElement | null) => {
@@ -408,7 +509,7 @@ export function Glass(props: GlassProps) {
   const touch = (type: 'down' | 'move' | 'up', e: ReactPointerEvent<HTMLDivElement>) => {
     const r = record.current;
     if (!r || !interactive || (disabled && !bar)) return;
-    ctx?.registry.renderer?.touch(r, type, e.clientX, e.clientY, e.timeStamp);
+    registry.renderer?.touch(r, type, e.clientX, e.clientY, e.timeStamp);
   };
   const pressed = useRef<number | null>(null);
   const downOn = useRef<Element | null>(null);
@@ -420,7 +521,7 @@ export function Glass(props: GlassProps) {
       {...drawable}
       {...rest}
       className={`lg-glass ${className ?? ''}`}
-      style={{...(interactive && (!disabled || bar) ? {touchAction: 'none'} : null), ...style}}
+      style={{...(interactive && (!disabled || bar) ? {touchAction} : null), ...style}}
       onPointerDown={(e) => {
         if (interactive && (!disabled || bar)) { e.currentTarget.setPointerCapture(e.pointerId); pressed.current = e.pointerId; downOn.current = e.target as Element; }
         delete e.currentTarget.dataset.lgHanded;
@@ -456,9 +557,8 @@ export function Glass(props: GlassProps) {
 
 /** Plain DOM drawn on its own, in paint order, with no glass: content that must sit above a glass that would otherwise cover it, or take the pointer over glass. */
 export function GlassLayer({style, className, children, ref: outer, plain = true, ...rest}: HTMLAttributes<HTMLDivElement> & {ref?: Ref<HTMLDivElement>; plain?: boolean}) {
-  const ctx = useContext(Ctx);
-  if (!ctx) throw new Error('<GlassLayer> must be inside <GlassRoot>');
-  const {registry} = ctx;
+  const registry = useContext(RegistryCtx);
+  if (!registry) throw new Error('<GlassLayer> must be inside <GlassRoot>');
   const ref = useRef<HTMLDivElement | null>(null);
   const setRef = useCallback((el: HTMLDivElement | null) => {
     ref.current = el;
@@ -480,11 +580,20 @@ export function GlassLayer({style, className, children, ref: outer, plain = true
   );
 }
 
+/** The glass edge of a sheet: iOS's cover sheet while it slides (the lock screen over the Home Screen). An element in paint order: what is drawn before it
+ *  is bent inward along its box's border, 30 pt deep, and dispersed at the very edge; what follows is drawn over it, unbent. `radius`: its corners (pt,
+ *  continuous; one number or top left, top right, bottom right, bottom left), by default the cover sheet's 62. `amount`: 0 (none: nothing drawn) to 1,
+ *  to bring it in as the sheet starts to move. It fills its positioned parent unless `style` places it; put it in a nested `<GlassRoot radius>` of
+ *  the same corners to slide the sheet. */
+export function GlassEdge({radius = 62, amount = 1, style, className}: {radius?: number | [number, number, number, number]; amount?: number; style?: CSSProperties; className?: string}) {
+  const r = Array.isArray(radius) ? radius : [radius, radius, radius, radius];
+  return <GlassLayer aria-hidden="true" data-lg-sheet-edge={[...r, Math.max(0, Math.min(1, amount))].join(' ')} className={className} style={{position: 'absolute', inset: 0, pointerEvents: 'none', ...style}} />;
+}
+
 /** Text or icons in a palette tone over glass: the element's alpha is its coverage, its colour the tone applied to the glass under it, so it stays legible over anything. */
 export function Vibrant({tone, style, className, children, ...rest}: HTMLAttributes<HTMLSpanElement> & {tone: Tone}) {
-  const ctx = useContext(Ctx);
-  if (!ctx) throw new Error('<Vibrant> must be inside <GlassRoot>');
-  const {registry} = ctx;
+  const registry = useContext(RegistryCtx);
+  if (!registry) throw new Error('<Vibrant> must be inside <GlassRoot>');
   const ref = useRef<HTMLSpanElement>(null);
   const record = useRef<GlassRecord | null>(null);
   useLayoutEffect(() => {
@@ -511,30 +620,31 @@ export function Vibrant({tone, style, className, children, ...rest}: HTMLAttribu
 }
 
 export function useIconScale() {
-  return useContext(Ctx)?.iconSet?.scale ?? 3;
+  return useContext(EnvCtx)?.iconSet?.scale ?? 3;
 }
 export function useIcon(name: string, size: number, variant?: string) {
-  const ctx = useContext(Ctx);
-  return ctx?.iconSet?.entries[`symbol:${name}|${size}${variant ? `|${variant}` : ''}`] ?? null;
+  const env = useContext(EnvCtx);
+  return env?.iconSet?.entries[`symbol:${name}|${size}${variant ? `|${variant}` : ''}`] ?? null;
 }
 
 export function NamedIcon({name, size = 17, variant, layer, style, className}: {name: string; size?: number; variant?: string; layer?: [number, number]; style?: CSSProperties; className?: string}) {
-  const ctx = useContext(Ctx), entry = useIcon(name, size, variant), ref = useRef<HTMLSpanElement>(null);
+  const iconSet = useContext(EnvCtx)?.iconSet ?? null, entry = useIcon(name, size, variant), ref = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     const mask = ref.current?.firstElementChild as HTMLElement | null;
-    if (!mask || !entry || !ctx?.iconSet) return;
-    if (ref.current!.closest('.lg-glass, .lg-vibrant')) {
-      mask.dataset.lgGlyphsGpu = `${ctx.iconSet.base}${encodeURIComponent(entry.file)}`; mask.dataset.lgEdge = ''; mask.style.visibility = 'hidden';
+    if (!mask || !entry || !iconSet) return;
+    const host = ref.current!.closest('.lg-glass, .lg-vibrant, [data-lg-scroll]');
+    if (host && !host.matches('[data-lg-scroll]')) {
+      mask.dataset.lgGlyphsGpu = `${iconSet.base}${encodeURIComponent(entry.file)}`; mask.dataset.lgEdge = ''; mask.style.visibility = 'hidden';
       if (entry.shapes) mask.dataset.lgShapes = JSON.stringify(entry.shapes);
     }
     else { delete mask.dataset.lgGlyphsGpu; mask.style.visibility = ''; }
   });
-  if (!entry || !ctx?.iconSet) {
+  if (!entry || !iconSet) {
     if (hasIconFallback(name, size, variant)) return <IconFallback name={name} size={size} variant={variant} style={style} className={className} />;
     console.warn(`[glass] no icon "${name}" at ${size} pt${variant ? ` (${variant})` : ''} in <GlassRoot iconSet>`);
     return <span className={className} style={{display: 'inline-block', ...style}} />;
   }
-  const [w, h] = entry.frame, scale = ctx.iconSet.scale, url = `${ctx.iconSet.base}${encodeURIComponent(entry.file)}`;
+  const [w, h] = entry.frame, scale = entry.scale ?? iconSet.scale, url = `${iconSet.base}${encodeURIComponent(entry.file)}`;
   return (
     <span ref={ref} aria-hidden="true" className={className} style={{display: 'inline-block', position: 'relative', flex: 'none', width: w, height: h, ...style}}>
       { }

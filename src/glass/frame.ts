@@ -38,6 +38,8 @@ function frame() {
 
 export function requestFrame(scope?: FrameScope) { want(scope); schedule(); }
 
+if (typeof window !== 'undefined') Object.assign(window, {__glassFrame: () => requestFrame(), __glassTicking: () => tickers.size > 0});
+
 export function addTicker(t: Ticker, scope?: FrameScope): () => void {
   tickers.set(t, scope); schedule();
   return () => { tickers.delete(t); };
@@ -78,6 +80,12 @@ export function presentedGlass(el: Element, root: Element): {glass: number; mate
     if (v?.materialize !== undefined) materialize = (materialize ?? 1) * v.materialize;
   }
   return {glass, materialize, dematerialize};
+}
+
+export function presentedOpacity(el: Element, root: Element): number {
+  let o = 1;
+  for (let e: Element | null = el; e && e !== root; e = e.parentElement) { const v = values.get(e)?.opacity; if (v !== undefined && !e.hasAttribute('data-lg-group')) o *= v; }
+  return Math.max(0, Math.min(1, o));
 }
 
 export function presentedOffset(el: Element, root: Element): [number, number] {

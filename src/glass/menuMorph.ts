@@ -59,7 +59,7 @@ export class MenuMorph {
   private readonly s0: number;
   private readonly ch: Record<Channel, Spring>;
 
-  constructor(private button: Rect, private panel: Rect, private dpr = 3) {
+  constructor(private button: Rect, private panel: Rect, private dpr = 3, private corner = 32) {
     this.s0 = button.h / 2 / panel.w;
     const [bx, by] = centre(button);
     this.ch = {scale: spring(this.s0), height: spring(panel.w), radius: spring(panel.w / 2), kick: spring(0), q: spring(0), x: spring(bx), y: spring(by),
@@ -72,6 +72,7 @@ export class MenuMorph {
     const [x, y] = this.phase === 'open' ? centre(panel) : centre(button), [sx, sy] = this.phase === 'open' ? this.pivot() : centre(button);
     Object.assign(this.ch.x, {target: x}); Object.assign(this.ch.sourceX, {target: sx}); Object.assign(this.ch.sourceY, {target: sy});
     if (!this.due.some((d) => d.exact)) Object.assign(this.ch.y, {target: y});
+    if (this.phase === 'open') Object.assign(this.ch.height, {target: panel.h});
   }
 
   private get down() { return this.panel.y + this.panel.h / 2 > this.button.y + this.button.h / 2; }
@@ -119,7 +120,7 @@ export class MenuMorph {
     this.due = open ? [
       step(0.1, (at, display) => {
         this.expanded = true;
-        to(ch.radius, 32, r, d);
+        to(ch.radius, this.corner, r, d);
         ch.y.target = y - ch.kick.target;
         this.due.push({at: given.restore !== undefined ? at + given.restore : Math.min(display, at + DISPLAY), exact: true, run: () => { ch.y.target = centre(this.panel)[1]; }});
         this.due.sort((a, b) => a.at - b.at || +!!a.exact - +!!b.exact);
@@ -187,7 +188,7 @@ export class ContextMenuMorph implements PanelMorph {
   expanded = true;
   private t: number | null = null;
   private readonly ch: Record<'x' | 'y' | 'w' | 'h' | 'q', Spring>;
-  constructor(private source: Rect, private panel: Rect) {
+  constructor(private source: Rect, private panel: Rect, private corner = 32) {
     const s = this.small();
     this.ch = {x: spring(s.x + s.w / 2), y: spring(s.y + s.h / 2), w: spring(s.w), h: spring(s.h), q: spring(0)};
   }
@@ -220,7 +221,7 @@ export class ContextMenuMorph implements PanelMorph {
     const {ch, panel: P} = this, w = ch.w.value, h = ch.h.value, s = w / P.w, cx = ch.x.value, cy = ch.y.value, q = ch.q.value;
     const root = this.phase === 'open' ? clamp01(q) : .02 + .98 * clamp01(q);
     return {
-      panel: {x: cx - w / 2, y: cy - h / 2, w, h, radius: Math.min(32 * s, h / 2)},
+      panel: {x: cx - w / 2, y: cy - h / 2, w, h, radius: Math.min(this.corner * s, h / 2)},
       source: {x: cx, y: cy, w: 0, h: 0, radius: 0},
       q, union: 0, scale: s, height: h / s, expanded: true, rows: clamp01(q), label: 0,
       copies: [0, root], generations: [1, 0], host: 1,

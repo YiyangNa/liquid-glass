@@ -1,6 +1,6 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
-import {Glass, useGlassPage, useGlassScheme, Vibrant} from './react';
+import {Glass, useGlassDpr, useGlassPage, useGlassScheme, useRootResize, Vibrant, useSafeArea} from './react';
 import {layoutBox} from './renderer';
 import {addTicker, commit, frameNow, present} from './frame';
 import {MaterialInk} from './iconFallback';
@@ -56,12 +56,14 @@ function rangeBox(r: Range, root: HTMLElement) {
 }
 
 /** The row of edit actions (Copy, Paste, ...) shown above or below a selection. */
-export function EditMenu({open, onOpenChange, actions, source: given, onOverflow, safeArea = [62, 0, 34, 0]}: EditMenuProps) {
-  const page = useGlassPage(), scheme = useGlassScheme(), ink = INK[scheme], box = useRef<HTMLDivElement | null>(null);
+export function EditMenu({open, onOpenChange, actions, source: given, onOverflow, safeArea: safeAreaGiven}: EditMenuProps) {
+  const safeArea = useSafeArea(safeAreaGiven);
+  const page = useGlassPage(), scheme = useGlassScheme(), dpr = useGlassDpr(), ink = INK[scheme], box = useRef<HTMLDivElement | null>(null);
   const [shown, setShown] = useState(false), [, poke] = useState(0), [pressed, setPressed] = useState<number | null>(null);
   const st = useRef({at: 0, closing: false, off: () => {}, anchor: [.5, 0] as [number, number], w: 0, chosen: null as EditMenuAction | null,
     source: null as {x: number; y: number; w: number; h: number} | null}).current;
   useEffect(() => { poke((n) => n + 1); }, []);
+  useRootResize(shown, () => poke((n) => n + 1));
   useEffect(() => () => st.off(), [st]);
   const run = () => {
     st.off();
@@ -92,7 +94,7 @@ export function EditMenu({open, onOpenChange, actions, source: given, onOverflow
   const live = given instanceof Range ? rangeBox(given, root) : given;
   if (open || !st.source) st.source = live;
   const source = st.source;
-  const dpr = window.devicePixelRatio || 3, font = getComputedStyle(root).fontFamily, vw = root.offsetWidth || 402, vh = root.offsetHeight || 874;
+  const font = getComputedStyle(root).fontFamily, vw = root.offsetWidth || 402, vh = root.offsetHeight || 874;
   const cells: {a: EditMenuAction; x: number; w: number; lw: number}[] = [];
   let x = END;
   for (const a of actions) { const lw = labelWidth(a.label, font, dpr); cells.push({a, x, w: lw + 2 * PAD, lw}); x += lw + 2 * PAD; }

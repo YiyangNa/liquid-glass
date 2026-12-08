@@ -70,6 +70,11 @@ struct QOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 @fragment fn fsQuad(in: QOut) -> @location(0) vec4f {
   return textureSample(tex, samp, in.uv);
 }
+fn half4(v: vec4f) -> vec4f { return bitcast<vec4f>(bitcast<vec4u>(v) & vec4u(0xFFFFE000u)); }
+@fragment fn fsQuadStraight(in: QOut) -> @location(0) vec4f {
+  let c = textureSample(tex, samp, in.uv);
+  return half4(vec4f(c.rgb * c.a, c.a));
+}
 @fragment fn fsLayer(in: QOut) -> @location(0) vec4f {
   return textureSample(tex, samp, in.uv) * q.pad.x;
 }
@@ -87,6 +92,16 @@ ${supercircleWGSL}
   let c = select(vec2f((local.x - hs.x) / portal.b.w + portal.d.z * 0.5, local.y / portal.b.w), local, portal.a.w > 0.5);
   let uv = (portal.d.xy + c) * dpr / vec2f(textureDimensions(tex));
   return textureSampleLevel(tex, samp, uv, 0.0) * cover;
+}
+@fragment fn fsQuadRounded(in: QOut) -> @location(0) vec4f {
+  let c = in.pos.xy - portal.a.xy;
+  let left = c.x < portal.a.z * 0.5;
+  let r = select(select(portal.b.z, portal.b.w, left), select(portal.b.y, portal.b.x, left), c.y < portal.a.w * 0.5);
+  let inside = select(0.0, 1.0, all(c >= vec2f(0.0)) && all(c < portal.a.zw));
+  let cov = select(inside, supercircle(c, portal.a.zw, min(r, 0.5 * min(portal.a.z, portal.a.w))), r > 0.5);
+  let col = textureSampleLevel(tex, samp, in.uv, 0.0);
+  let a = cov * (1.0 - portal.c.x);
+  return vec4f(col.rgb * a, a);
 }
 struct Lens { a: vec4f };
 @group(0) @binding(3) var<uniform> lens: Lens;

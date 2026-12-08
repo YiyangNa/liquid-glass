@@ -21,6 +21,8 @@ import trash from '@material-symbols/svg-400/rounded/delete.svg?raw';
 import more from '@material-symbols/svg-400/rounded/more_horiz.svg?raw';
 import copy from '@material-symbols/svg-400/rounded/content_copy.svg?raw';
 import add from '@material-symbols/svg-400/rounded/add.svg?raw';
+import mobile from '@material-symbols/svg-400/rounded/mobile.svg?raw';
+import tablet from '@material-symbols/svg-400/rounded/tablet.svg?raw';
 import hide from '@material-symbols/svg-400/rounded/visibility_off.svg?raw';
 import slideshow from '@material-symbols/svg-400/rounded/slideshow.svg?raw';
 import album from '@material-symbols/svg-400/rounded/photo_album.svg?raw';
@@ -46,12 +48,12 @@ import link from '@material-symbols/svg-400/rounded/link.svg?raw';
 import leaf from '@material-symbols/svg-400/rounded/eco.svg?raw';
 import lightMode from '@material-symbols/svg-400/rounded/light_mode.svg?raw';
 import waterDrop from '@material-symbols/svg-400/rounded/water_drop-fill.svg?raw';
-import openInFull from '@material-symbols/svg-400/rounded/open_in_full.svg?raw';
-import closeX from '@material-symbols/svg-400/rounded/close.svg?raw';
 import darkMode from '@material-symbols/svg-400/rounded/dark_mode.svg?raw';
 import contrast from '@material-symbols/svg-400/rounded/contrast.svg?raw';
 import chevronLeft from '@material-symbols/svg-400/rounded/chevron_left.svg?raw';
 import chevronRight from '@material-symbols/svg-400/rounded/chevron_right.svg?raw';
+import codeSvg from '@material-symbols/svg-400/rounded/code.svg?raw';
+import tocSvg from '@material-symbols/svg-400/rounded/toc.svg?raw';
 
 type IconProps = {size?: number; color?: string; style?: CSSProperties};
 const pathOf = (svg: string) => svg.match(/ d="([^"]+)"/)![1];
@@ -82,6 +84,8 @@ export const Trash = symbol(trash, 28);
 export const Ellipsis = symbol(more, 28);
 export const Copy = symbol(copy, 22);
 export const Plus = symbol(add, 28);
+export const PhoneIcon = symbol(mobile, 20);
+export const PadIcon = symbol(tablet, 20);
 export const Hide = symbol(hide, 22);
 export const Slideshow = symbol(slideshow, 22);
 export const Album = symbol(album, 22);
@@ -117,9 +121,12 @@ export const Lens = ({size = 24, color, style}: IconProps) => (
 export const GitHub = ({size = 22, color, style}: IconProps) => (
   <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true" style={{display: 'block', ...style}}><path fill={color ?? 'currentColor'} d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z" /></svg>
 );
-export const Expand = symbol(openInFull, 20);
-export const Close = symbol(closeX, 22);
+export const Npm = ({size = 22, color, style}: IconProps) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true" style={{display: 'block', ...style}}><path fill={color ?? 'currentColor'} d="M0 0h16v16h-4V4H8v12H0z" /></svg>
+);
 export const Moon = symbol(darkMode, 26);
 export const Auto = symbol(contrast, 26);
 export const ChevronLeft = symbol(chevronLeft, 26);
 export const ChevronRight = symbol(chevronRight, 26);
+export const CodeIcon = symbol(codeSvg, 22);
+export const Contents = symbol(tocSvg, 26);

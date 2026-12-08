@@ -41,6 +41,27 @@ export function circularField(w: number, h: number, r: number): Float32Array {
 
 export type CornerCurve = 'continuous' | 'circular';
 
+const CORNER_CURVE = (() => {
+  const pts: [number, number][] = [], N = 12;
+  for (let k = 0; k <= 2 * N; k++) {
+    const t = k <= N ? k / N : (2 * N - k) / N, poly = (((3.1560099124908447 - .9260540008544922 * t) * t - 3.6412200927734375) * t + 1.268030047416687) * t + .2685309946537018;
+    const m = 1 / (1 - t * t * poly) / Math.sqrt(1 + t * t);
+    pts.push(k <= N ? [m, t * m] : [t * m, m]);
+  }
+  return pts;
+})();
+export function continuousRectPath(x: number, y: number, w: number, h: number, rx: number[], ry: number[] = rx): string {
+  const f = (v: number) => String(Math.round(v * 100) / 100), out: string[] = [];
+  const corner = (k: number, cx: number, cy: number, sx: number, sy: number, reverse: boolean) => {
+    const ex = Math.min(rx[k] * K, w / 2), ey = Math.min(ry[k] * K, h / 2);
+    if (!(ex > 0 && ey > 0)) { out.push(`${f(cx)} ${f(cy)}`); return; }
+    const pts = reverse ? [...CORNER_CURVE].reverse() : CORNER_CURVE;
+    for (const [px, py] of pts) out.push(`${f(cx + sx * ex * (1 - px))} ${f(cy + sy * ey * (1 - py))}`);
+  };
+  corner(0, x, y, 1, 1, false); corner(1, x + w, y, -1, 1, true); corner(2, x + w, y + h, -1, -1, false); corner(3, x, y + h, 1, -1, true);
+  return `M ${out.join(' L ')} Z`;
+}
+
 export function supercircleCoverage(w: number, h: number, r: number, curve: CornerCurve = 'continuous'): Uint8ClampedArray {
   const f = curve === 'circular' ? circularField(w, h, r) : supercircleField(w, h, 0, 0, w, h, r), out = new Uint8ClampedArray(w * h);
   for (let i = 0; i < f.length; i++) out[i] = Math.round(f[i] * 255);

@@ -18,18 +18,21 @@
     <link rel="icon" href="/site/favicon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/site/apple-touch-icon.png" />
     <style>
-      #site-boot { position: fixed; left: 0; top: 0; z-index: 3000; display: flex; align-items: center; justify-content: center; width: 100%;
-        height: calc(100vh - 70px); height: calc(100dvh - 70px); min-height: 560px; transition: opacity .35s ease;
-        background: radial-gradient(60% 55% at 50% 100%, rgba(0, 20, 30, .45), rgba(0, 20, 30, .18) 55%, transparent 100%), url(/site/hero.jpg) center / cover no-repeat, #16808b; }
-      @media (max-width: 759px) { #site-boot { height: calc(100vh - 62px); height: calc(100dvh - 62px); } }
+      #site-boot { position: fixed; inset: 0; z-index: 3000; display: flex; align-items: center; justify-content: center; transition: opacity .35s ease; background: #f2f2f7; color: #8e8e93; }
       #site-boot svg { width: 30px; height: 30px; animation: site-boot-spin .8s steps(8) infinite; }
       @keyframes site-boot-spin { to { transform: rotate(360deg); } }
       @media (prefers-reduced-motion: reduce) { #site-boot svg { animation-duration: 2.4s; } }
+      @media (prefers-color-scheme: dark) { #site-boot { background: #000; } }
+      :root[data-scheme="light"] #site-boot { background: #f2f2f7; }
+      :root[data-scheme="dark"] #site-boot { background: #000; }
     </style>
+    <script>
+      try { var q = new URLSearchParams(location.search).get('dark'), v = q === '1' ? 'dark' : q === '0' ? 'light' : localStorage.getItem('site-appearance'); if (v === 'light' || v === 'dark') document.documentElement.dataset.scheme = v; } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="site-boot" aria-label="Loading" role="progressbar"><svg viewBox="-15 -15 30 30" aria-hidden="true">
-      <g stroke="#fff" stroke-width="2.6" stroke-linecap="round">
+      <g stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
         <line y1="-6.5" y2="-12" opacity="1" /><line y1="-6.5" y2="-12" opacity=".87" transform="rotate(-45)" /><line y1="-6.5" y2="-12" opacity=".74" transform="rotate(-90)" /><line y1="-6.5" y2="-12" opacity=".61" transform="rotate(-135)" />
         <line y1="-6.5" y2="-12" opacity=".48" transform="rotate(-180)" /><line y1="-6.5" y2="-12" opacity=".38" transform="rotate(-225)" /><line y1="-6.5" y2="-12" opacity=".3" transform="rotate(-270)" /><line y1="-6.5" y2="-12" opacity=".24" transform="rotate(-315)" />
       </g></svg></div>

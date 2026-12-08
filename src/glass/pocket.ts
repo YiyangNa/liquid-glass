@@ -35,6 +35,7 @@ export function pocketLuminance(glass: 'light' | 'dark', luma: number, darkening
 }
 
 export function pocketOf(el: HTMLElement): {host: HTMLElement; edge: 'top' | 'bottom'; hardBottom?: number} | null {
+  if (el.closest('[data-lg-pocket-leave]')) return null;
   const bars = el.closest<HTMLElement>('[data-lg-bars]');
   let host: HTMLElement | null = null;
   if (bars) host = bars.dataset.lgBars ? document.querySelector<HTMLElement>(`[data-lg-pocket-id="${CSS.escape(bars.dataset.lgBars)}"]`) : null;

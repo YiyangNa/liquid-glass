@@ -3,7 +3,7 @@ import {bbox, uncovered, type Rect, type SceneWrites} from './sceneWrites';
 import {supercircleWGSL} from './shaders';
 
 const WGSL = `
-struct U { rect: vec4f, card: vec4f, shadow: vec4f, under: vec4f, underK: vec4f };
+struct U { rect: vec4f, card: vec4f, shadow: vec4f, under: vec4f, underK: vec4f, clip: vec4f, clipR: vec4f, clipK: vec4f };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var saved: texture_2d<f32>;
 @group(0) @binding(2) var drawn: texture_2d<f32>;
@@ -33,6 +33,13 @@ fn gauss(inside: f32, R: f32) -> f32 {
   if (u.underK.y > 0.5) {
     cov *= 1.0 - supercircle(pos.xy - u.under.xy, u.under.zw, min(u.underK.x, 0.5 * min(u.under.z, u.under.w)));
   }
+  if (u.clipK.x > 0.5) {
+    let c = pos.xy - u.clip.xy;
+    let left = c.x < u.clip.z * 0.5;
+    let r = select(select(u.clipR.z, u.clipR.w, left), select(u.clipR.y, u.clipR.x, left), c.y < u.clip.w * 0.5);
+    let inside = select(0.0, 1.0, all(c >= vec2f(0.0)) && all(c < u.clip.zw));
+    cov *= select(inside, supercircle(c, u.clip.zw, min(r, 0.5 * min(u.clip.z, u.clip.w))), r > 0.5);
+  }
   return mix(s * (1.0 - sh), d, u.card.y * cov);
 }
 `;
@@ -41,6 +48,7 @@ export interface GroupFrame {
   opacity: number;
   card?: {rect: [number, number, number, number]; radius: number; shadow: [number, number, number]};
   under?: {rect: [number, number, number, number]; radius: number};
+  clip?: {rect: [number, number, number, number]; radii: [number, number, number, number]};
 }
 
 export type GroupSaved = {tex: GPUTexture; scene: GPUTexture; rects: Rect[]; stop: () => void};
@@ -74,7 +82,7 @@ export async function createGroupGPU(device: GPUDevice) {
         const cr = {x: c0.rect[0] - m, y: c0.rect[1] - m, w: c0.rect[2] + 2 * m, h: c0.rect[3] + 2 * m};
         region = bbox(region ? [region, cr] : [cr]);
       }
-      const u = uniform!(80);
+      const u = uniform!(128);
       if (!region) return u;
       const x0 = Math.max(0, Math.floor(region.x)), y0 = Math.max(0, Math.floor(region.y)), x1 = Math.min(W, Math.ceil(region.x + region.w)), y1 = Math.min(H, Math.ceil(region.y + region.h));
       if (x1 <= x0 || y1 <= y0) return u;
@@ -84,7 +92,7 @@ export async function createGroupGPU(device: GPUDevice) {
       enc.copyTextureToTexture({texture: scene, origin: [R.x, R.y]}, {texture: d, origin: [R.x, R.y]}, [R.w, R.h]);
       const c = f.card, o = f.under;
       device.queue.writeBuffer(u, 0, new Float32Array([...(c?.rect ?? [0, 0, 0, 0]), c?.radius ?? 0, Math.max(0, Math.min(1, f.opacity)), c ? 1 : 0, 0, ...(c?.shadow ?? [0, 1, 0]), 0,
-        ...(o?.rect ?? [0, 0, 0, 0]), o?.radius ?? 0, o ? 1 : 0, 0, 0]));
+        ...(o?.rect ?? [0, 0, 0, 0]), o?.radius ?? 0, o ? 1 : 0, 0, 0, ...(f.clip?.rect ?? [0, 0, 0, 0]), ...(f.clip?.radii ?? [0, 0, 0, 0]), f.clip ? 1 : 0, 0, 0, 0]));
       const r = enc.beginRenderPass({colorAttachments: [{view: scene.createView(), loadOp: 'load', storeOp: 'store'}]});
       r.setScissorRect(R.x, R.y, R.w, R.h);
       r.setPipeline(pipeline);
@@ -92,6 +100,7 @@ export async function createGroupGPU(device: GPUDevice) {
       r.draw(3); r.end();
       return u;
     },
+    destroy() { pool.forEach((t) => t.destroy()); pool = []; used = 0; size = [0, 0]; },
   };
 }
 export type GroupGPU = Awaited<ReturnType<typeof createGroupGPU>>;

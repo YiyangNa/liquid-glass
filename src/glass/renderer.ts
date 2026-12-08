@@ -1,4 +1,5 @@
 import {contentLensWGSL, copyWGSL, glyphWGSL, premultiplyWGSL, quadWGSL, vibrantWGSL} from './shaders';
+import {continuousRectPath} from './supercircle';
 import {barDisabledTintMatrix, barProminentLabel, disabledLabel, disabledTintMatrix, paletteVars, prominentLabel, tintMatrix, tintRGBA, toneMatrix, type GlassScheme, type GlassTint, type Tone} from './palette';
 import {createRegularGlassRenderer} from './glassGPU.js';
 import {createLensPasses, type LensFrame} from './lensGPU';
@@ -8,6 +9,7 @@ type MaterialOutputSpring = ReturnType<typeof createMaterialOutputSpring>;
 import {MaterialPath} from './material/materialPath.js';
 import {createAppearance as createWebToolbarMaterialAppearance} from './material/appearance.ts';
 import {lumaNotification, LUMA_LIMITS} from './material/luma.ts';
+import {providerMargin, schemeRecipe} from './material/recipe.ts';
 import {criticalSpring, edgePocketsOf, pocketAlphas, pocketFloatingStyle, pocketLumaStyle, pocketLuminance, pocketMaterial, pocketOf, quantizeLuma, type PocketState} from './pocket';
 import {IOS26_5} from './platform/ios26_5.ts';
 import type {Platform} from './platform/types.ts';
@@ -16,9 +18,11 @@ import {createGroupGPU, type GroupGPU, type GroupSaved} from './groupGPU';
 import {FrameProfiler} from './profile';
 import {cacheDevice, type DeviceCache, uniformPool} from './gpuCache';
 import {bbox, SceneWrites} from './sceneWrites';
-import {addPainter, glassClock, presentationOf, presentedGlass, presentedOffset, requestFrame} from './frame';
+import {addPainter, glassClock, presentationOf, presentedGlass, presentedOffset, presentedOpacity, requestFrame} from './frame';
 import {createCATransitionBlur, transitionBlurPlan} from './render/transitionBlur.js';
 import {createBackdropGPU, type BackdropSpec} from './backdropGPU';
+import {createEdgeGPU} from './edgeGPU';
+import {createExtGPU} from './extGPU';
 import {flattenPath, type Contour} from './path';
 
 interface AppearanceSnapshot {
@@ -49,6 +53,7 @@ interface GlassPasses {
   contentMask(enc: GPUCommandEncoder, o: object): void;
   field(id: string): {texture: GPUTexture; origin: number[]} | null;
   collect(onLuma: (id: string, sum: Float32Array) => void): void;
+  inFlight(): number;
   release(id: string): void;
   endFrame(): void;
   destroy(): void;
@@ -67,7 +72,8 @@ const eventClock = () => (window as unknown as {__glassEventNow?: number}).__gla
 
 export interface GlassRecord {
   el: HTMLElement;
-  kind: 'glass' | 'layer' | 'vibrant';
+  kind: 'glass' | 'layer' | 'vibrant' | 'root';
+  child?: () => GlassRenderer | null;
   tone?: Tone;
   tint?: GlassTint;
   prominent?: boolean;
@@ -102,6 +108,25 @@ export interface SceneSource {
   platform?: () => Platform;
   placed?: () => void;
   drawn?: () => void;
+  nested?: {onRender: () => void};
+}
+
+let sharedDevicePromise: Promise<{device: GPUDevice; cache: DeviceCache}> | null = null;
+function getSharedDevice(): Promise<{device: GPUDevice; cache: DeviceCache}> {
+  if (!sharedDevicePromise) {
+    sharedDevicePromise = (async () => {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) throw new Error('No WebGPU adapter');
+      const device = await adapter.requestDevice({requiredLimits: LUMA_LIMITS, requiredFeatures: adapter.features.has('timestamp-query') ? ['timestamp-query'] : []});
+      if (typeof (device.queue as DrawQueue).drawElementImageToTexture !== 'function')
+        throw new Error('GPUQueue.drawElementImageToTexture missing');
+      device.addEventListener('uncapturederror', (e) => console.error('[glass] gpu:', (e as GPUUncapturedErrorEvent).error.message));
+      device.lost.then(() => { sharedDevicePromise = null; });
+      const cache = cacheDevice(device);
+      return {device, cache};
+    })().catch((err) => { sharedDevicePromise = null; throw err; });
+  }
+  return sharedDevicePromise;
 }
 
 type DrawableCanvas = HTMLCanvasElement & {
@@ -143,12 +168,18 @@ const drawnByUs = (records: GlassRecord[]) => records.filter((g) => (g.kind !== 
 const inPortal = (el: Element) => !!el.closest('[data-lg-portal]');
 
 type LayoutMemo = {offset: Map<HTMLElement, [number, number]>; size: Map<HTMLElement, [number, number]>; scroll: Map<HTMLElement, [number, number]>;
-  client: Map<HTMLElement, [number, number, number, number]>; overflows: Map<HTMLElement, boolean>; clip: Map<HTMLElement, Rect>; clipAll: Map<HTMLElement, Rect>; z: Map<HTMLElement, number[]>;
+  client: Map<HTMLElement, [number, number, number, number]>; overflows: Map<HTMLElement, boolean>; clip: Map<HTMLElement, Rect>; clipAll: Map<HTMLElement, Rect>; z: Map<HTMLElement, {el: HTMLElement; z: number}[]>;
+  zNode: Map<HTMLElement, number | null>; box: Map<HTMLElement, Rect>; style: Map<HTMLElement, CSSStyleDeclaration>;
   parent: Map<HTMLElement, HTMLElement | null>; root: HTMLElement};
 let memo: LayoutMemo | null = null;
 const openLayoutMemo = (root: HTMLElement) => { memo = {offset: new Map(), size: new Map(), scroll: new Map(), client: new Map(), overflows: new Map(), clip: new Map(), clipAll: new Map(), z: new Map(),
-  parent: new Map(), root}; };
+  zNode: new Map(), box: new Map(), style: new Map(), parent: new Map(), root}; };
 const closeLayoutMemo = () => { memo = null; };
+const styleOf = (e: HTMLElement): CSSStyleDeclaration => {
+  let s = memo?.style.get(e);
+  if (!s) { s = getComputedStyle(e); memo?.style.set(e, s); }
+  return s;
+};
 const scrollOf = (e: HTMLElement): [number, number] => {
   let v = memo?.scroll.get(e);
   if (!v) { v = [e.scrollLeft, e.scrollTop]; memo?.scroll.set(e, v); }
@@ -162,6 +193,8 @@ const clientOf = (e: HTMLElement): [number, number, number, number] => {
 
 export function layoutBox(el: HTMLElement, root: HTMLElement): Rect {
   const m = memo?.root === root ? memo : null;
+  const known = m?.box.get(el);
+  if (known) return {...known};
   let x = 0, y = 0;
   for (let e: HTMLElement | null = el; e && e !== root; e = offsetParentOf(e, m)) {
     const [ox, oy] = fractionalOffset(e);
@@ -175,7 +208,9 @@ export function layoutBox(el: HTMLElement, root: HTMLElement): Rect {
   }
   const [px, py] = presentedOffset(el, root);
   const [w, h] = borderBoxSize(el);
-  return {x: x + px, y: y + py, w, h};
+  const r = {x: x + px, y: y + py, w, h};
+  m?.box.set(el, r);
+  return {...r};
 }
 
 function offsetParentOf(e: HTMLElement, m: LayoutMemo | null): HTMLElement | null {
@@ -211,13 +246,14 @@ function borderBoxSize(el: HTMLElement): [number, number] {
   return v;
 }
 function borderBoxSizeLive(el: HTMLElement): [number, number] {
-  const s = getComputedStyle(el);
+  const s = styleOf(el);
   const w = parseFloat(s.width), h = parseFloat(s.height);
   if (!Number.isFinite(w) || !Number.isFinite(h)) return [el.offsetWidth, el.offsetHeight];
   if (s.boxSizing === 'border-box') return [w, h];
-  const sum = (...k: string[]) => k.reduce((a, p) => a + (parseFloat(s.getPropertyValue(p)) || 0), 0);
-  return [w + sum('padding-left', 'padding-right', 'border-left-width', 'border-right-width'),
-    h + sum('padding-top', 'padding-bottom', 'border-top-width', 'border-bottom-width')];
+  return [
+    w + (parseFloat(s.paddingLeft) || 0) + (parseFloat(s.paddingRight) || 0) + (parseFloat(s.borderLeftWidth) || 0) + (parseFloat(s.borderRightWidth) || 0),
+    h + (parseFloat(s.paddingTop) || 0) + (parseFloat(s.paddingBottom) || 0) + (parseFloat(s.borderTopWidth) || 0) + (parseFloat(s.borderBottomWidth) || 0),
+  ];
 }
 
 function fractionalOffset(e: HTMLElement): [number, number] {
@@ -233,7 +269,7 @@ function fractionalOffsetLive(e: HTMLElement): [number, number] {
     const r = e.getBoundingClientRect(), q = p.getBoundingClientRect(), k = q.width / borderBoxSize(p)[0] || 1;
     return [(r.left - q.left) / k - p.clientLeft + p.scrollLeft, (r.top - q.top) / k - p.clientTop + p.scrollTop];
   }
-  const s = getComputedStyle(e);
+  const s = styleOf(e);
   if (s.position === 'absolute' || s.position === 'fixed') {
     const left = parseFloat(s.left), top = parseFloat(s.top);
     if (Number.isFinite(left) && Number.isFinite(top)) return [left + (parseFloat(s.marginLeft) || 0), top + (parseFloat(s.marginTop) || 0)];
@@ -241,36 +277,48 @@ function fractionalOffsetLive(e: HTMLElement): [number, number] {
   return [e.offsetLeft, e.offsetTop];
 }
 
-function clipBox(el: HTMLElement, root: HTMLElement, screen = true): Rect {
-  const cache = memo && memo.root === root ? (screen ? memo.clip : memo.clipAll) : null, known = cache?.get(el);
+type ClipRect = Rect & {r?: [number, number, number, number]};
+function clipBox(el: HTMLElement, root: HTMLElement, screen = true, stop: HTMLElement = root): ClipRect {
+  const cache = stop === root && memo && memo.root === root ? (screen ? memo.clip : memo.clipAll) : null, known = cache?.get(el);
   if (known) return {...known};
   const [, , rw, rh] = clientOf(root);
-  let c: Rect = screen ? {x: 0, y: 0, w: rw, h: rh} : {x: -1e6, y: -1e6, w: 2e6, h: 2e6};
-  for (let e = el.parentElement; e && e !== root; e = e.parentElement) {
+  let c: ClipRect = screen ? {x: 0, y: 0, w: rw, h: rh} : {x: -1e6, y: -1e6, w: 2e6, h: 2e6};
+  for (let e = el.parentElement; e && e !== root && e !== stop; e = e.parentElement) {
     let clips = memo?.overflows.get(e);
-    if (clips === undefined) { const s = getComputedStyle(e); clips = !(s.overflowX === 'visible' && s.overflowY === 'visible'); memo?.overflows.set(e, clips); }
+    if (clips === undefined) { const s = styleOf(e); clips = !(s.overflowX === 'visible' && s.overflowY === 'visible'); memo?.overflows.set(e, clips); }
     if (!clips) continue;
     const b = layoutBox(e, root), [cl, ct, cw, ch] = clientOf(e);
     const x0 = Math.max(c.x, b.x + cl), y0 = Math.max(c.y, b.y + ct);
     const x1 = Math.min(c.x + c.w, b.x + cl + cw), y1 = Math.min(c.y + c.h, b.y + ct + ch);
-    c = {x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0)};
+    const round = e.dataset.lgClipRound?.split(' ').map(Number), ex0 = b.x + cl, ey0 = b.y + ct, ex1 = ex0 + cw, ey1 = ey0 + ch, near = (a: number, v: number) => Math.abs(a - v) < .01;
+    const corner = (k: number, cx: number, cy: number, xs: number[], ys: number[]) => round && near(cx, xs[0]) && near(cy, ys[0]) ? round[k] ?? 0
+      : c.r && near(cx, xs[1]) && near(cy, ys[1]) ? c.r[k] : 0;
+    const r: [number, number, number, number] = [corner(0, x0, y0, [ex0, c.x], [ey0, c.y]), corner(1, x1, y0, [ex1, c.x + c.w], [ey0, c.y]),
+      corner(2, x1, y1, [ex1, c.x + c.w], [ey1, c.y + c.h]), corner(3, x0, y1, [ex0, c.x], [ey1, c.y + c.h])];
+    c = {x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0), ...(r.some((v) => v > 0) ? {r} : null)};
   }
   cache?.set(el, c);
   return {...c};
 }
 
-function zPath(el: HTMLElement, root: HTMLElement): number[] {
+function zPath(el: HTMLElement, root: HTMLElement): {el: HTMLElement; z: number}[] {
   const known = memo && memo.root === root ? memo.z.get(el) : undefined;
   if (known) return known;
   const v = zPathLive(el, root);
   if (memo && memo.root === root) memo.z.set(el, v);
   return v;
 }
-function zPathLive(el: HTMLElement, root: HTMLElement): number[] {
-  const path: number[] = [];
+function zPathLive(el: HTMLElement, root: HTMLElement): {el: HTMLElement; z: number}[] {
+  const m = memo?.root === root ? memo : null;
+  const path: {el: HTMLElement; z: number}[] = [];
   for (let e: HTMLElement | null = el; e && e !== root; e = e.parentElement) {
-    const s = getComputedStyle(e);
-    if (s.position !== 'static' && s.zIndex !== 'auto') path.unshift(Number(s.zIndex) || 0);
+    let z = m?.zNode.get(e);
+    if (z === undefined) {
+      const s = styleOf(e);
+      z = s.position !== 'static' && s.zIndex !== 'auto' ? (Number(s.zIndex) || 0) : null;
+      m?.zNode.set(e, z);
+    }
+    if (z !== null) path.unshift({el: e, z});
   }
   return path;
 }
@@ -279,21 +327,28 @@ export function paintOrder<T extends {el: HTMLElement}>(records: T[], root: HTML
   const keyed = records.map((r) => ({r, z: zPath(r.el, root)}));
   keyed.sort((a, b) => {
     for (let i = 0; i < Math.max(a.z.length, b.z.length); i++) {
-      const d = (a.z[i] ?? 0) - (b.z[i] ?? 0);
+      const ae = a.z[i], be = b.z[i];
+      if (ae && be && ae.el === be.el) continue;
+      const d = (ae?.z ?? 0) - (be?.z ?? 0);
       if (d) return d;
+      break;
     }
     return a.r.el.compareDocumentPosition(b.r.el) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
   });
   return keyed.map((k) => k.r);
 }
 
-function clipPathFor(box: Rect, sx: number, sy: number, cx: number, cy: number, clip: Rect): string {
+function clipPathFor(box: Rect, sx: number, sy: number, cx: number, cy: number, clip: ClipRect): string {
   const x0 = cx - (box.w / 2) * sx, y0 = cy - (box.h / 2) * sy;
   const top = Math.max(0, (clip.y - y0) / sy), left = Math.max(0, (clip.x - x0) / sx);
   const bottom = Math.max(0, (y0 + box.h * sy - (clip.y + clip.h)) / sy);
   const right = Math.max(0, (x0 + box.w * sx - (clip.x + clip.w)) / sx);
-  if (top + left + bottom + right < 0.01) return '';
+  const e = .01, reach = [x0 <= clip.x + e && y0 <= clip.y + e, x0 + box.w * sx >= clip.x + clip.w - e && y0 <= clip.y + e,
+    x0 + box.w * sx >= clip.x + clip.w - e && y0 + box.h * sy >= clip.y + clip.h - e, x0 <= clip.x + e && y0 + box.h * sy >= clip.y + clip.h - e];
+  const radii = clip.r ? clip.r.map((v, k) => (reach[k] ? v : 0)) : null, rounded = radii && radii.some((v) => v > 0);
+  if (top + left + bottom + right < 0.01 && !rounded) return '';
   const r = (v: number) => `${Math.round(v * 100) / 100}px`;
+  if (rounded) return `path('${continuousRectPath(left, top, box.w - left - right, box.h - top - bottom, radii.map((v) => v / sx), radii.map((v) => v / sy))}')`;
   return `inset(${r(top)} ${r(right)} ${r(bottom)} ${r(left)})`;
 }
 
@@ -312,6 +367,8 @@ export interface FrameStats {
   pending: number;
   unprepared: number;
   adapting: number;
+  readonly readbacks: number;
+  readonly asked: boolean;
 }
 
 export class GlassRenderer {
@@ -319,9 +376,11 @@ export class GlassRenderer {
   private ctx: GPUCanvasContext;
   private format: GPUTextureFormat;
   private sampler: GPUSampler;
-  private pipes!: {quad: GPURenderPipeline; present: GPURenderPipeline; vibrant: GPURenderPipeline; premultiply: GPURenderPipeline; glyph: GPURenderPipeline;
+  private pipes!: {quad: GPURenderPipeline; quadStraight: GPURenderPipeline; quadRounded: GPURenderPipeline; present: GPURenderPipeline; vibrant: GPURenderPipeline; premultiply: GPURenderPipeline; glyph: GPURenderPipeline;
     layer: GPURenderPipeline; lensLayer: GPURenderPipeline; contentLens: GPURenderPipeline; portal: GPURenderPipeline; vibrantLayer: GPURenderPipeline; glyphLayer: GPURenderPipeline};
   private backdrops!: ReturnType<typeof createBackdropGPU>;
+  private edges!: ReturnType<typeof createEdgeGPU>;
+  private bgExt!: ReturnType<typeof createExtGPU>;
   private layerBlur!: {encode(a: {encoder: GPUCommandEncoder; source: GPUTexture; plan: unknown; id: unknown}): {texture: GPUTexture}; retain(ids: Set<unknown>): void; destroy(): void};
   private layerTextures: GPUTexture[] = [];
   private texturePool = new Map<string, {tex: GPUTexture; since: number}[]>();
@@ -353,27 +412,29 @@ export class GlassRenderer {
   private grouped: GPUTexture | null = null;
   private routeRest: GPUTexture | null = null;
   private glassIds = new WeakMap<object, string>();
-  private liveIds = new Set<string>();
+  private liveIds = new Map<string, number>();
   private paths = new Map<string, MaterialPath>();
-  private appearances = new Map<string, {app: Appearance; epoch: number; feedbackId: number; pocket: string | null; outputs: MaterialOutputSpring | null; lumaAt: number; timer: number | null; tone: {spring: FluidSpring | null; w: number; target: number; epoch: number} | null}>();
+  private appearances = new Map<string, {app: Appearance; epoch: number; feedbackId: number; pocket: string | null; outputs: MaterialOutputSpring | null; lumaAt: number; timer: number | null; ownSum?: Float32Array; tone: {spring: FluidSpring | null; w: number; target: number; epoch: number} | null}>();
   private lookIds = new Map<string, string>();
-  private pockets = new Map<string, PocketState & {style: 'soft' | 'hard' | 'hidden'; attached?: boolean; inherited?: boolean; born?: boolean; lumaOff?: boolean; darkening: number; glass: 'light' | 'dark'; material: ReturnType<typeof pocketMaterial>;
+  private pockets = new Map<string, PocketState & {style: 'soft' | 'hard' | 'hidden'; attached?: boolean; atOnce?: string; inherited?: boolean; born?: boolean; lumaOff?: boolean; darkening: number; glass: 'light' | 'dark'; material: ReturnType<typeof pocketMaterial>;
     visibility: ReturnType<typeof criticalSpring>; replayAlpha: ReturnType<typeof criticalSpring>; blackAlpha: ReturnType<typeof criticalSpring>;
-    velocity: number; scrollTop: number; scrollAt: number | null; lumaAt: number | null; timer: number | null}>();
+    velocity: number; scrollTop: number; scrollAt: number | null; lumaAt: number | null; timer: number | null;
+    latchAt?: number;
+    floating?: ReturnType<typeof criticalSpring>; floatingVisible?: boolean;
+    host?: HTMLElement}>();
   private pocketIds = new WeakMap<HTMLElement, string>();
-  private snapshots = new Map<Element, {raw: GPUTexture; tex: GPUTexture}>();
-  private schemes = new WeakMap<HTMLElement, GlassScheme>();
+  private orderedCache: {raw: GlassRecord[]; sorted: GlassRecord[]} | null = null;
+  private paintOrderDirty = true;
+  private pendingChanged = new Set<Element>();
+  private snapshots = new Map<Element, {raw: GPUTexture; tex: GPUTexture | null; premul: boolean; seen: number}>();
+  private schemes = new WeakMap<HTMLElement, string>();
+  private env: {dark: number; platform: Platform; dpr: number} | null = null;
   private uniforms: GPUBuffer | null = null;
   private offPaint: () => void;
-  stats: FrameStats = {frames: 0, snapshotsDrawn: 0, reblurs: 0, pending: 0, adapting: 0, unprepared: 0};
+  stats: FrameStats = {frames: 0, snapshotsDrawn: 0, reblurs: 0, pending: 0, adapting: 0, unprepared: 0, readbacks: 0, asked: false};
 
   static async create(canvas: HTMLCanvasElement, source: SceneSource): Promise<GlassRenderer> {
-    const adapter = await navigator.gpu.requestAdapter();
-    if (!adapter) throw new Error('No WebGPU adapter');
-    const device = await adapter.requestDevice({requiredLimits: LUMA_LIMITS, requiredFeatures: adapter.features.has('timestamp-query') ? ['timestamp-query'] : []});
-    if (typeof (device.queue as DrawQueue).drawElementImageToTexture !== 'function')
-      throw new Error('GPUQueue.drawElementImageToTexture missing');
-    const cache = cacheDevice(device);
+    const {device, cache} = await getSharedDevice();
     const passes = (await createRegularGlassRenderer(device)) as GlassPasses;
     const r = new GlassRenderer(canvas as DrawableCanvas, device, source, passes, await createPocketGPU(device), await createGroupGPU(device));
     r.deviceCache = cache;
@@ -384,8 +445,30 @@ export class GlassRenderer {
   private toneSystem(el: Element, scheme: GlassScheme): GlassScheme {
     return el.closest('[data-lg-tone-color="page"]') ? (this.source.dark() ? 'dark' : 'light') : scheme;
   }
+  sceneTexture(): GPUTexture | null {
+    return this.drawn ? this.targets?.scene ?? null : null;
+  }
+  private resizeSnap: {tex: GPUTexture; at: number; duration: number} | null = null;
+  crossfadeResize(durationMs = 100) {
+    const src = this.drawn ? this.targets?.scene : null;
+    if (!src || durationMs <= 0) return;
+    this.resizeSnap?.tex.destroy();
+    const tex = this.device.createTexture({size: [src.width, src.height], format: 'rgba8unorm', usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING});
+    const enc = this.device.createCommandEncoder();
+    enc.copyTextureToTexture({texture: src}, {texture: tex}, [src.width, src.height]);
+    this.device.queue.submit([enc.finish()]);
+    this.resizeSnap = {tex, at: glassClock() ?? performance.now(), duration: durationMs};
+    this.invalidate();
+  }
+  setNear(v: boolean) {
+    if (v === this.near) return;
+    this.near = v;
+    if (v && (!this.drawn || this.asked || this.missed.size > 0)) this.canvas.requestPaint();
+  }
   private constructor(private canvas: DrawableCanvas, private device: GPUDevice, private source: SceneSource, private passes: GlassPasses, private pocketGPU: PocketGPU, private groupGPU: GroupGPU) {
     this.uniformPool = uniformPool(device);
+    if (source.nested) this.near = false;
+    Object.defineProperties(this.stats, {readbacks: {get: () => passes.inFlight() + pocketGPU.inFlight(), enumerable: true}, asked: {get: () => this.asked, enumerable: true}});
     this.prof = new FrameProfiler(device, device.features.has('timestamp-query'));
     this.lens = createLensPasses(device);
     this.ctx = canvas.getContext('webgpu')!;
@@ -398,7 +481,13 @@ export class GlassRenderer {
     }).catch(() => {});
     this.sampler = device.createSampler({magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge'});
     this.createPipelines();
-    device.addEventListener('uncapturederror', (e) => console.error('[glass] gpu:', (e as GPUUncapturedErrorEvent).error.message));
+    const owns = (node: Node | null): boolean => {
+      const el = node instanceof Element ? node : node?.parentElement ?? null;
+      if (!el) return true;
+      if (el === canvas) return false;
+      const c = el.closest('canvas');
+      return c === canvas || (c === el && el.parentElement?.closest('canvas') === canvas);
+    };
     let recorded: Rect = {x: 0, y: 0, w: 0, h: 0};
     const inView = (): Rect => {
       const r = canvas.getBoundingClientRect(), k = r.width > 0 ? canvas.clientWidth / r.width : 1;
@@ -411,24 +500,30 @@ export class GlassRenderer {
       if (v.w < 1 || v.h < 1) return;
       if (v.x >= recorded.x - 1 && v.y >= recorded.y - 1 && v.x + v.w <= recorded.x + recorded.w + 1 && v.y + v.h <= recorded.y + recorded.h + 1) return;
       recorded = v;
-      for (const el of canvas.querySelectorAll<HTMLElement>('[drawable]')) repaintDrawable(el);
+      for (const el of canvas.querySelectorAll<HTMLElement>('[drawable]')) if (el.closest('canvas') === canvas) repaintDrawable(el);
       this.invalidate();
+    };
+    const onResize = () => {
+      check();
+      const dpr = window.devicePixelRatio || 1, [cw, ch] = borderBoxSize(canvas);
+      if (canvas.width !== Math.max(1, Math.round(cw * dpr)) || canvas.height !== Math.max(1, Math.round(ch * dpr))) this.invalidate();
     };
     const seen = new IntersectionObserver(check, {threshold: Array.from({length: 21}, (_, i) => i / 20)});
     seen.observe(canvas);
     addEventListener('scroll', check, {capture: true, passive: true});
-    addEventListener('resize', check);
-    const nearby = new IntersectionObserver((es) => {
+    addEventListener('resize', onResize);
+    const nearby = source.nested ? null : new IntersectionObserver((es) => {
       const v = es[es.length - 1].isIntersecting;
       if (v === this.near) return;
       this.near = v;
       if (v) canvas.requestPaint();
     }, {rootMargin: '25%'});
-    nearby.observe(canvas);
+    nearby?.observe(canvas);
     const onPaint = (e: Event) => {
       const changed0 = (e as PaintEvent).changedElements ?? [], dpr = window.devicePixelRatio || 1;
-      if (!changed0.length && !this.asked && canvas.width === Math.max(1, Math.round(canvas.clientWidth * dpr)) && canvas.height === Math.max(1, Math.round(canvas.clientHeight * dpr))) return;
-      if (!this.near && this.drawn) { for (const el of changed0) this.missed.add(el); this.asked = true; return; }
+      const [cw0, ch0] = borderBoxSize(canvas);
+      if (!changed0.length && !this.asked && canvas.width === Math.max(1, Math.round(cw0 * dpr)) && canvas.height === Math.max(1, Math.round(ch0 * dpr))) return;
+      if (!this.near && (this.drawn || source.nested)) { for (const el of changed0) this.missed.add(el); this.asked = true; return; }
       this.asked = false;
       try {
         const changed = this.missed.size ? [...this.missed, ...changed0] : changed0;
@@ -439,15 +534,24 @@ export class GlassRenderer {
         if (root) openLayoutMemo(root);
         this.render(new Set(changed));
         this.drawn = true;
+        this.source.nested?.onRender();
       } catch (error) {
         console.error('[glass] render failed', error);
-      } finally { closeLayoutMemo(); this.prof.finish(); this.deviceCache?.frame(); this.uniformPool.recycle(); }
+      } finally { closeLayoutMemo(); this.prof.finish(); if (!this.source.nested) this.deviceCache?.frame(); this.uniformPool.recycle(); }
     };
-    const onScroll = () => { this.asked = true; this.syncClips(); };
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Element && !owns(e.target)) return;
+      this.asked = true; this.syncClips(e.target instanceof Element ? e.target : null);
+    };
     const mutated = new MutationObserver((records) => {
+      let mine = false;
+      for (const r of records) if (owns(r.target)) { mine = true; break; }
+      if (!mine) return;
+      this.paintOrderDirty = true;
       if (this.asked) return;
       const first = new Map<Node, Map<string | null, string | null>>();
       for (const r of records) {
+        if (!owns(r.target)) continue;
         if (r.type === 'childList') { this.invalidate(); return; }
         const m = first.get(r.target) ?? first.set(r.target, new Map()).get(r.target)!;
         if (!m.has(r.attributeName)) m.set(r.attributeName, r.oldValue);
@@ -461,7 +565,7 @@ export class GlassRenderer {
     canvas.addEventListener('scroll', onScroll, {capture: true, passive: true});
     const offPainter = addPainter(() => this.invalidate(), canvas);
     this.offPaint = () => {
-      seen.disconnect(); nearby.disconnect(); mutated.disconnect(); removeEventListener('scroll', check, {capture: true}); removeEventListener('resize', check);
+      seen.disconnect(); nearby?.disconnect(); mutated.disconnect(); removeEventListener('scroll', check, {capture: true}); removeEventListener('resize', onResize);
       offPainter();
       canvas.removeEventListener('paint', onPaint);
       canvas.removeEventListener('scroll', onScroll, {capture: true});
@@ -483,7 +587,10 @@ export class GlassRenderer {
   }
 
   private place(g: GlassRecord, root: HTMLElement) {
-    const box = layoutBox(g.el, root), clip = clipBox(g.el, root), hitClip = clipBox(g.el, root, false);
+    const nav = g.el.closest<HTMLElement>('[data-lg-nav-key]');
+    const np = nav ? presentationOf(nav) : undefined;
+    const navMoving = !!np && ((np.x ?? 0) !== 0 || (np.y ?? 0) !== 0);
+    const box = layoutBox(g.el, root), clip = clipBox(g.el, root), hitClip = clipBox(g.el, root, false, navMoving && nav ? nav : root);
     const ps = presentedScale(g.el, root, box.x + box.w / 2, box.y + box.h / 2);
     const mo = g.motion, sx = (g.pose?.scale[0] ?? 1) * (mo?.scale[0] ?? 1) * ps.sx, sy = (g.pose?.scale[1] ?? 1) * (mo?.scale[1] ?? 1) * ps.sy;
     const tx = (g.pose?.translation[0] ?? 0) + (mo?.translation[0] ?? 0) + ps.dx, ty = (g.pose?.translation[1] ?? 0) + (mo?.translation[1] ?? 0) + ps.dy, shape = mo?.shape ?? 1;
@@ -500,7 +607,9 @@ export class GlassRenderer {
     }
     const m = g.kind === 'glass' ? SHADOW_MARGIN_PT : 0, rx = fsx * Math.max(1, shx), ry = fsy * Math.max(1, shy);
     const reach: Rect = {x: cx - (box.w / 2) * rx - m, y: cy - (box.h / 2) * ry - m, w: box.w * rx + 2 * m, h: box.h * ry + 2 * m};
-    const visible = box.w > 0 && box.h > 0 && clip.w > 0 && clip.h > 0;
+    const pad = Math.max(g.kind === 'glass' ? 64 : Math.ceil(3 * (presentationOf(g.el)?.blur ?? 0)) + 2, this.nestedRecordFixed ? 0 : 100);
+    const onScreen = overlaps({x: reach.x - pad, y: reach.y - pad, w: reach.w + 2 * pad, h: reach.h + 2 * pad}, clip) || inPortal(g.el);
+    const visible = box.w > 0 && box.h > 0 && clip.w > 0 && clip.h > 0 && onScreen;
     const free = ps.sx !== 1 || ps.sy !== 1 ? presentedOffset(g.el, root) : null;
     return {g, box, clip, hitClip, sx: fsx, sy: fsy, tx: cx - (box.x + box.w / 2), ty: cy - (box.y + box.h / 2), cx, cy, reach, visible, shx, shy, still, free};
   }
@@ -523,6 +632,7 @@ export class GlassRenderer {
   private writes = new SceneWrites();
 
   private applyClip(p: ReturnType<GlassRenderer['place']>) {
+    if (!p.visible && !p.hitClip.r) return;
     const shown = p.box.w > 0 && p.box.h > 0 && p.hitClip.w > 0 && p.hitClip.h > 0;
     const value = shown ? clipPathFor(p.box, p.sx, p.sy, p.cx, p.cy, p.hitClip) : 'inset(100%)';
     if ((this.clipPaths.get(p.g.el) ?? '') === value) return;
@@ -530,13 +640,17 @@ export class GlassRenderer {
     p.g.el.style.clipPath = value;
   }
 
-  private syncClips() {
+  private syncClips(scrolled: Element | null = null) {
     const root = this.source.root();
     if (!root) return;
     const own = !memo;
     if (own) openLayoutMemo(root);
     let places: ReturnType<GlassRenderer['place']>[];
-    try { places = drawnByUs(this.source.glasses()).map((g) => this.place(g, root)); } finally { if (own) closeLayoutMemo(); }
+    try {
+      const all = drawnByUs(this.source.glasses());
+      const affected = scrolled && scrolled !== root ? all.filter((g) => scrolled.contains(g.el)) : all;
+      places = affected.map((g) => this.place(g, root));
+    } finally { if (own) closeLayoutMemo(); }
     for (const p of places) this.applyClip(p);
   }
 
@@ -555,19 +669,20 @@ export class GlassRenderer {
   }
 
   private asked = true;
+  private sampledAt: number | undefined;
   private near = true;
   private drawn = false;
   private missed = new Set<Element>();
   invalidate() {
     this.asked = true;
-    if (this.near || !this.drawn) this.canvas.requestPaint();
+    if (this.near || (!this.drawn && !this.source.nested)) this.canvas.requestPaint();
   }
 
   private lumaDue(st: {lumaAt: number | null; timer: number | null}, wall: number) {
     const I = this.platform.pocket.interval, EARLY = 35;
     const deadline = st.lumaAt ?? wall;
     if (wall < deadline - EARLY) {
-      if (st.timer === null) st.timer = window.setTimeout(() => { st.timer = null; this.invalidate(); }, deadline - EARLY - wall + 1);
+      if (st.timer === null && glassClock() === undefined) st.timer = window.setTimeout(() => { st.timer = null; this.invalidate(); }, deadline - EARLY - wall + 1);
       return false;
     }
     st.lumaAt = (Math.floor(Math.max(wall, deadline) / I) + 1) * I;
@@ -576,10 +691,33 @@ export class GlassRenderer {
 
   destroy() {
     this.offPaint();
-    for (const id of this.liveIds) forgetDebug(id);
-    for (const id of this.pocketGPU.ids()) forgetDebug(id);
+    this.prof.destroy();
+    for (const st of this.pockets.values()) if (st.timer !== null) clearTimeout(st.timer);
+    for (const a of this.appearances.values()) if (a.timer !== null) clearTimeout(a.timer);
+    this.pockets.clear();
+    this.appearances.clear();
+    for (const id of this.liveIds.keys()) forgetDebug(id);
+    for (const id of this.pocketGPU.ids()) { this.pocketGPU.release(id); forgetDebug(id); }
+    this.groupGPU.destroy();
+    this.bgExt.destroy();
+    this.offscreen?.destroy(); this.offscreen = null;
     this.passes.destroy();
-    this.device.destroy();
+    this.layerBlur.destroy();
+    if (this.targets) { this.targets.scene.destroy(); this.targets.sample.destroy(); this.targets.dest.destroy(); this.targets = null; }
+    this.resizeSnap?.tex.destroy(); this.resizeSnap = null;
+    for (const s of this.snapshots.values()) { s.raw.destroy(); s.tex?.destroy(); }
+    this.snapshots.clear();
+    this.grouped?.destroy(); this.grouped = null;
+    this.routeRest?.destroy(); this.routeRest = null;
+    this.uniforms?.destroy(); this.uniforms = null;
+    for (const x of this.layerTextures) x.destroy();
+    this.layerTextures = [];
+    for (const l of this.texturePool.values()) for (const e of l) e.tex.destroy();
+    this.texturePool.clear();
+    for (const t of this.glyphTextures.values()) t?.destroy();
+    this.glyphTextures.clear();
+    for (const t of this.shapeTextures) t.destroy();
+    this.shapeTextures = [];
   }
 
   private createPipelines() {
@@ -591,6 +729,8 @@ export class GlassRenderer {
       d.createRenderPipeline({layout: 'auto', vertex: {module, entryPoint: vs}, fragment: {module, entryPoint: fs, targets: [{format, blend}]}, primitive: {topology: 'triangle-list'}});
     this.pipes = {
       quad: pipe(quad, 'vsQuad', 'fsQuad', 'rgba8unorm', premul),
+      quadStraight: pipe(quad, 'vsQuad', 'fsQuadStraight', 'rgba8unorm', premul),
+      quadRounded: pipe(quad, 'vsQuad', 'fsQuadRounded', 'rgba8unorm', premul),
       present: pipe(copy, 'vsFull', 'fsCopy', this.format),
       vibrant: pipe(vibrant, 'vsQuad', 'fsVibrant', 'rgba8unorm'),
       premultiply: pipe(premultiply, 'vsFull', 'fsPremultiply', 'rgba16float'),
@@ -604,6 +744,8 @@ export class GlassRenderer {
     };
     this.layerBlur = createCATransitionBlur(d, 'rgba8unorm');
     this.backdrops = createBackdropGPU(d);
+    this.edges = createEdgeGPU(d);
+    this.bgExt = createExtGPU(d);
   }
 
   private ensureTargets(w: number, h: number) {
@@ -615,34 +757,85 @@ export class GlassRenderer {
     return this.targets;
   }
 
-  private snapshot(el: HTMLElement, dpr: number, changed: Set<Element>): GPUTexture | null {
+  private snapshot(el: HTMLElement, dpr: number, changed: Set<Element>, premul = true, enc?: GPUCommandEncoder): GPUTexture | null {
     const [bw, bh] = borderBoxSize(el), w = Math.round(bw * dpr), h = Math.round(bh * dpr);
     if (w < 1 || h < 1) return null;
     let s = this.snapshots.get(el);
     const stale = !s || s.raw.width !== w || s.raw.height !== h;
     if (stale) {
-      s?.raw.destroy(); s?.tex.destroy();
-      s = {raw: this.device.createTexture({size: [w, h], format: 'rgba8unorm', usage: TEX_USAGE_OF()}), tex: this.device.createTexture({size: [w, h], format: 'rgba16float', usage: TEX_USAGE_OF()})};
+      s?.raw.destroy(); s?.tex?.destroy();
+      s = {raw: this.device.createTexture({size: [w, h], format: 'rgba8unorm', usage: TEX_USAGE_OF()}), tex: null, premul: false, seen: this.stats.frames};
       this.snapshots.set(el, s);
-    }
+    } else s!.seen = this.stats.frames;
     if (stale || changed.has(el)) {
       try {
         (this.device.queue as DrawQueue).drawElementImageToTexture({source: el}, {texture: s!.raw, size: [w, h]});
         this.stats.snapshotsDrawn++;
+        changed.delete(el);
+        s!.premul = false;
       } catch {
         this.snapshots.delete(el);
-        s!.raw.destroy(); s!.tex.destroy();
+        s!.raw.destroy(); s!.tex?.destroy();
         return null;
       }
-      const prev = this.prof.at('snapshot'), enc = this.prof.encoder(this.device.createCommandEncoder()), p = enc.beginRenderPass({colorAttachments: [{view: s!.tex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
+    }
+    if (!premul) return s!.raw;
+    if (!s!.tex) s!.tex = this.device.createTexture({size: [w, h], format: 'rgba16float', usage: TEX_USAGE_OF()});
+    if (!s!.premul) {
+      const prev = this.prof.at('snapshot'), own = !enc, e = enc ?? this.prof.encoder(this.device.createCommandEncoder());
+      const p = e.beginRenderPass({colorAttachments: [{view: s!.tex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
       p.setPipeline(this.pipes.premultiply);
       p.setBindGroup(0, this.device.createBindGroup({layout: this.pipes.premultiply.getBindGroupLayout(0), entries: [{binding: 0, resource: s!.raw.createView()}]}));
       p.draw(3);
       p.end();
-      this.device.queue.submit([enc.finish()]);
+      if (own) this.device.queue.submit([e.finish()]);
+      s!.premul = true;
       this.prof.at(prev);
     }
     return s!.tex;
+  }
+
+  private applyGlassPalette(g: GlassRecord, glassScheme: GlassScheme, platform: Platform) {
+    const tint = g.tint ?? (g.prominent ? 'blue' : undefined);
+    const paletteKey = `${glassScheme}/${g.prominent ? tint : ''}/${g.disabled ? 'off' : ''}`;
+    if (this.schemes.get(g.el) === paletteKey) return;
+    this.schemes.set(g.el, paletteKey);
+    const vars = paletteVars(glassScheme, platform);
+    if (g.prominent && tint) vars['--lg-label'] = g.bar ? barProminentLabel(glassScheme) : prominentLabel(tint, glassScheme);
+    if (g.disabled && !g.bar) vars['--lg-label'] = disabledLabel(glassScheme, platform);
+    for (const [key, val] of Object.entries(vars)) g.el.style.setProperty(key, val);
+    g.el.dataset.glassScheme = glassScheme;
+  }
+
+  private syncEnvironment(dark: number, platform: Platform, dpr: number, rawGlasses: GlassRecord[]) {
+    const prev = this.env;
+    this.env = {dark, platform, dpr};
+    if (!prev) return;
+    const darkChanged = prev.dark !== dark;
+    const platformChanged = prev.platform !== platform;
+    const diffusionChanged = prev.platform.diffusion.increased !== platform.diffusion.increased;
+    const paletteChanged = prev.platform.palette !== platform.palette;
+    if (darkChanged || diffusionChanged) {
+      for (const st of this.pockets.values()) if (st.timer !== null) clearTimeout(st.timer);
+      this.pockets.clear();
+    }
+    if (darkChanged || platformChanged) {
+      for (const a of this.appearances.values()) {
+        a.outputs?.reset();
+        if (darkChanged) a.tone = null;
+      }
+    }
+    if (darkChanged || paletteChanged) {
+      this.schemes = new WeakMap();
+      const nextScheme: GlassScheme = dark ? 'dark' : 'light';
+      for (const g of rawGlasses) {
+        if (g.kind !== 'glass' || !g.el.closest('[data-lg-hidden]')) continue;
+        this.applyGlassPalette(g, nextScheme, platform);
+        this.pendingChanged.add(g.el);
+        for (const w of g.el.querySelectorAll<HTMLElement>('[data-lg-item]')) if (w.closest('.lg-glass') === g.el) this.pendingChanged.add(w);
+      }
+    }
+    if (prev.dpr !== dpr) this.clipPaths.clear();
   }
 
   private render(changed: Set<Element>) {
@@ -650,7 +843,7 @@ export class GlassRenderer {
     if (!root) return;
     const prof = this.prof;
     prof.begin();
-    const cssW = canvas.clientWidth, cssH = canvas.clientHeight;
+    const [cssW, cssH] = borderBoxSize(canvas);
     const W = Math.max(1, Math.round(cssW * dpr)), H = Math.max(1, Math.round(cssH * dpr));
     if (canvas.width !== W || canvas.height !== H) {
       canvas.width = W;
@@ -661,16 +854,32 @@ export class GlassRenderer {
     const trace: {t: number; at: number; pockets: Record<string, unknown>; glasses: Record<string, unknown>} | null = Array.isArray(traceLog)
       ? {t: +now.toFixed(2), at: +performance.now().toFixed(2), pockets: {}, glasses: {}} : null;
     if (trace) traceLog!.push(trace);
+    for (const el of this.pendingChanged) if (el.isConnected) changed.add(el);
+    this.pendingChanged.clear();
     for (const el of changed) { const p = this.placedOnCanvas.get(el); if (p) this.rasterCover.set(el, p); this.recull.delete(el); }
 
     const t = this.ensureTargets(W, H);
-    const glasses = paintOrder(drawnByUs(this.source.glasses()), root);
+    const writes = this.writes;
+    writes.begin();
+    const enc = writes.encoder(prof.encoder(this.device.createCommandEncoder()));
+    const rawGlasses = this.source.glasses();
+    let glasses: GlassRecord[];
+    if (!this.paintOrderDirty && this.orderedCache && this.orderedCache.raw.length === rawGlasses.length && this.orderedCache.raw.every((g, i) => g === rawGlasses[i])) {
+      glasses = this.orderedCache.sorted;
+    } else {
+      glasses = paintOrder(drawnByUs(rawGlasses), root);
+      this.orderedCache = {raw: rawGlasses, sorted: glasses};
+      this.paintOrderDirty = false;
+    }
     const dark = this.source.dark() ? 1 : 0;
-    const rootTex = this.snapshot(root, dpr, changed);
+    const platform = this.platform;
+    this.syncEnvironment(dark, platform, dpr, rawGlasses);
+    const rootTex = this.snapshot(root, dpr, changed, false, enc);
 
     let moving = false, adapting = 0;
     for (const g of this.source.glasses()) if (g.flex && g.el.closest('[data-lg-hidden]')) { g.pose = g.flex.frame(now / 1000, [0, 0]); if (!g.flex.settled) moving = true; }
     const placed: ReturnType<GlassRenderer['place']>[] = [];
+    const nearPad = Math.max(cssW, cssH) * 0.25;
     const items = glasses.flatMap((g) => {
       if (g.flex) {
         const injected = (window as unknown as {__glassInjectPose?: GlassRecord['pose']}).__glassInjectPose;
@@ -680,7 +889,19 @@ export class GlassRenderer {
       }
       const p = this.place(g, root);
       placed.push(p);
-      return p.visible ? [{...p, fg: this.snapshot(g.el, dpr, changed)}] : [];
+      if (g.kind === 'root') {
+        changed.delete(g.el);
+        const isNear = p.box.w > 0 && p.box.h > 0 && p.clip.w > 0 && p.clip.h > 0
+          && overlaps({x: p.reach.x - nearPad, y: p.reach.y - nearPad, w: p.reach.w + 2 * nearPad, h: p.reach.h + 2 * nearPad}, p.clip);
+        g.child?.()?.setNear(isNear);
+        return p.visible ? [{...p, straight: false, fg: null}] : [];
+      }
+      const isWhole = (v: number) => Math.abs(v - Math.round(v)) < 1e-3;
+      const straight = g.kind === 'layer' && p.sx === 1 && p.sy === 1 && !((presentationOf(g.el)?.blur ?? 0) * dpr > .05)
+        && isWhole((p.cx - p.box.w / 2) * dpr) && isWhole((p.cy - p.box.h / 2) * dpr)
+        && isWhole(p.box.w * dpr) && isWhole(p.box.h * dpr);
+      if (g.kind === 'layer' && g.el.dataset.lgSheetEdge !== undefined) { changed.delete(g.el); return p.visible ? [{...p, straight: false, fg: null}] : []; }
+      return p.visible ? [{...p, straight, fg: this.snapshot(g.el, dpr, changed, !straight, enc)}] : [];
     });
     for (const p of placed) this.applyClip(p);
     type Frame = {g: {el: HTMLElement}; box: Rect; cx: number; cy: number; sx: number; sy: number};
@@ -734,7 +955,8 @@ export class GlassRenderer {
     }
     const u = new Float32Array((slots * UNIFORM_STRIDE) / 4);
     const at = (slot: number) => (slot * UNIFORM_STRIDE) / 4;
-    u.set([W, H, (root.offsetWidth / 2) * dpr, (root.offsetHeight / 2) * dpr, (root.offsetWidth / 2) * dpr, (root.offsetHeight / 2) * dpr], at(0));
+    const rw0 = rootTex ? rootTex.width : W, rh0 = rootTex ? rootTex.height : H;
+    u.set([W, H, rw0 / 2, rh0 / 2, rw0 / 2, rh0 / 2], at(0));
     items.forEach((it, i) => {
       const hw = (it.box.w / 2) * it.sx * dpr, hh = (it.box.h / 2) * it.sy * dpr;
       u.set([W, H, it.cx * dpr, it.cy * dpr, hw, hh], at(2 + i * 2));
@@ -746,9 +968,6 @@ export class GlassRenderer {
       this.device.createBindGroup({layout: p.getBindGroupLayout(0), entries: entries.map((resource, binding) => ({binding, resource}))});
     const view = (tex: GPUTexture) => tex.createView();
     const bg = dark ? {r: 0, g: 0, b: 0, a: 1} : {r: 1, g: 1, b: 1, a: 1};
-    const writes = this.writes;
-    writes.begin();
-    const enc = writes.encoder(prof.encoder(this.device.createCommandEncoder()));
     const pass = (target: GPUTexture | GPUTextureView, load: 'clear' | 'load', draw: (p: GPURenderPassEncoder) => void) => {
       const v = target instanceof GPUTexture ? target.createView() : target;
       const p = enc.beginRenderPass({colorAttachments: [{view: v, loadOp: load, storeOp: 'store', clearValue: bg}]});
@@ -762,11 +981,52 @@ export class GlassRenderer {
     };
     let routeBase: GPUTexture | null = null;
     let routeRestBase: GPUTexture | null = null;
-    let sampleFrom: GPUTexture | null = null, sourceMark = 0, sampleMark = 0;
+    const glassRegions: Rect[] = [];
+    const addRegion = (x0: number, y0: number, x1: number, y1: number) => {
+      const rx0 = Math.max(0, Math.floor(x0)), ry0 = Math.max(0, Math.floor(y0));
+      const rx1 = Math.min(W, Math.ceil(x1)), ry1 = Math.min(H, Math.ceil(y1));
+      if (rx1 <= rx0 || ry1 <= ry0) return;
+      let r: Rect = {x: rx0, y: ry0, w: rx1 - rx0, h: ry1 - ry0};
+      for (let i = glassRegions.length - 1; i >= 0; i--) {
+        if (overlaps(r, glassRegions[i])) { r = bbox([r, glassRegions[i]])!; glassRegions.splice(i, 1); }
+      }
+      glassRegions.push(r);
+    };
+    const sampleMargin = (wPt: number, hPt: number, variant: GlassRecord['variant'], lens: LensFrame | null, sc: GlassScheme) => {
+      const D = Math.min(wPt, hPt), small = D <= this.platform.luminance.below;
+      const r0 = schemeRecipe(this.platform, {scheme: sc, D, Dmin: D, pixelLength: 1 / dpr, frost: 0, small, luminance: sc === 'dark' ? 0 : 1});
+      const r1 = schemeRecipe(this.platform, {scheme: sc, D, Dmin: D, pixelLength: 1 / dpr, frost: 0, small, luminance: sc === 'dark' ? 1 : 0});
+      const r2 = schemeRecipe(this.platform, {scheme: sc, D, Dmin: D, pixelLength: 1 / dpr, frost: 2, small, luminance: sc === 'dark' ? 0 : 1});
+      const pm = Math.max(providerMargin(r0), providerMargin(r1), providerMargin(r2));
+      const blur = Math.max(r0.blur.radius2, r1.blur.radius2, r2.blur.radius2, r0.shadow.radius, r1.shadow.radius, r2.shadow.radius);
+      const v = this.platform.variants[lens ? 'lens' : variant ?? 'regular'];
+      const own = typeof v?.margin === 'function' ? v.margin({width: wPt, height: hPt, scheme: sc, lens: lens ? {h: lens.large ? lens.large.H : lens.recipe, tint: lens.tint, shadow: lens.shadow ?? null, large: !!lens.large, q: lens.large?.q ?? 1} : null}) : v?.margin ?? 0;
+      return Math.ceil(Math.max(pm, own ?? 0, lens ? 16 : 0) + 2.8 * blur) * dpr + 8;
+    };
+    for (const it of items) {
+      if (it.g.kind !== 'glass') continue;
+      const wPt = Math.max(it.box.w, it.box.w * it.sx * it.shx), hPt = Math.max(it.box.h, it.box.h * it.sy * it.shy);
+      const gSc: GlassScheme = dark ? 'dark' : 'light', mg = sampleMargin(wPt, hPt, it.g.variant, it.g.lens ?? null, gSc);
+      const hw = (wPt / 2) * dpr + mg, hh = (hPt / 2) * dpr + mg;
+      addRegion(it.cx * dpr - hw, it.cy * dpr - hh, it.cx * dpr + hw, it.cy * dpr + hh);
+      const bd = it.g.container?.backdrop;
+      if (bd) { const b = layoutBox(bd, root), bmg = sampleMargin(b.w, b.h, it.g.variant, null, gSc); addRegion(b.x * dpr - bmg, b.y * dpr - bmg, (b.x + b.w) * dpr + bmg, (b.y + b.h) * dpr + bmg); }
+    }
+    let sampleFrom: GPUTexture | null = null, sourceMark = 0, sampleMark = 0, samplePending = false;
     const refreshSample = () => {
+      samplePending = false;
+      if (!glassRegions.length) return;
       const src = routeBase ?? t.scene, whole = routeBase !== null || src !== sampleFrom || writes.since(t.sample, sampleMark).length > 0;
-      const r = whole ? {x: 0, y: 0, w: W, h: H} : bbox(writes.since(src, sourceMark));
-      if (r) enc.copyTextureToTexture({texture: src, origin: [r.x, r.y]}, {texture: t.sample, origin: [r.x, r.y]}, [r.w, r.h]);
+      const dirty = whole ? [{x: 0, y: 0, w: W, h: H}] : writes.since(src, sourceMark);
+      for (const g of glassRegions) {
+        const hits: Rect[] = [];
+        for (const d of dirty) {
+          const x0 = Math.max(g.x, d.x), y0 = Math.max(g.y, d.y), x1 = Math.min(g.x + g.w, d.x + d.w), y1 = Math.min(g.y + g.h, d.y + d.h);
+          if (x1 > x0 && y1 > y0) hits.push({x: x0, y: y0, w: x1 - x0, h: y1 - y0});
+        }
+        const r = bbox(hits);
+        if (r) enc.copyTextureToTexture({texture: src, origin: [r.x, r.y]}, {texture: t.sample, origin: [r.x, r.y]}, [r.w, r.h]);
+      }
       if (routeBase) { this.lens.group(enc, t.sample, t.scene, 1, false); sampleFrom = null; }
       else sampleFrom = src;
       sourceMark = writes.mark(src); sampleMark = writes.mark(t.sample);
@@ -830,14 +1090,14 @@ export class GlassRenderer {
     const pocketFrames = new Map<string, {frame: PocketFrame; scroll: HTMLElement | null; host: HTMLElement}>();
     for (const [id, band] of bands) {
       if (!Number.isFinite(band.y0)) continue;
-      const host = band.host, top = band.edge === 'top';
+      const host = band.host, top = band.edge === 'top', pScheme: GlassScheme = dark ? 'dark' : 'light';
       const style = (['soft', 'hard', 'hidden'].includes(host.dataset.lgPocket ?? '') ? host.dataset.lgPocket : 'soft') as 'soft' | 'hard' | 'hidden';
       let st = this.pockets.get(id);
       if (!st) {
-        st = {replay: false, darkening: 0, style, glass: scheme, material: pocketMaterial(), visibility: criticalSpring(this.platform.pocket.springs.visibility), replayAlpha: criticalSpring(this.platform.pocket.springs.alpha), blackAlpha: criticalSpring(this.platform.pocket.springs.alpha),
+        st = {replay: false, darkening: 0, style, glass: pScheme, material: pocketMaterial(), visibility: criticalSpring(this.platform.pocket.springs.visibility), replayAlpha: criticalSpring(this.platform.pocket.springs.alpha), blackAlpha: criticalSpring(this.platform.pocket.springs.alpha),
           velocity: 0, scrollTop: 0, scrollAt: null, lumaAt: (Math.floor((glassClock() ?? performance.now()) / this.platform.pocket.interval) + 1) * this.platform.pocket.interval, timer: null};
-        st.darkening = pocketLumaStyle(scheme, scheme, scheme === 'light' ? 1 : 0, st, 0, undefined, this.platform).darkening;
-        const a0 = pocketAlphas(style, scheme, scheme, st.replay, this.platform);
+        st.darkening = pocketLumaStyle(pScheme, pScheme, pScheme === 'light' ? 1 : 0, st, 0, undefined, this.platform).darkening;
+        const a0 = pocketAlphas(style, pScheme, pScheme, st.replay, this.platform);
         st.replayAlpha.set(a0.replay, now); st.blackAlpha.set(a0.black, now);
         const fromId = host.dataset.lgPocketFrom, fromHost = fromId ? document.querySelector<HTMLElement>(`[data-lg-pocket-id="${CSS.escape(fromId)}"]`) : null;
         const src = fromHost ? this.pockets.get(pocketKey({host: fromHost, edge: band.edge})) : undefined;
@@ -849,10 +1109,13 @@ export class GlassRenderer {
       const restyled = st.style !== style;
       st.style = style;
       const hb = layoutBox(host, root), x0 = Math.floor(hb.x * dpr), x1 = Math.ceil((hb.x + hb.w) * dpr);
+      const moved = top ? Number(host.querySelector<HTMLElement>(':scope > [data-lg-scroll]')?.dataset.lgEdgeBottom) : NaN, by1 = Number.isFinite(moved) ? moved : band.y1;
       const oy = top ? hb.y * dpr : (band.y0 - 64.8) * dpr;
-      const y0 = Math.floor(top ? oy : style === 'hard' ? band.y0 * dpr : oy), y1 = Math.ceil(top ? (style === 'hard' ? Math.max(band.y1, band.hardBottom ?? 0) : band.y1 + 64.8) * dpr : (hb.y + hb.h) * dpr);
+      const y0 = Math.floor(top ? oy : style === 'hard' ? band.y0 * dpr : oy), y1 = Math.ceil(top ? (style === 'hard' ? Math.max(by1, band.hardBottom ?? 0) : by1 + 64.8) * dpr : (hb.y + hb.h) * dpr);
+      st.host = host;
       const [mx, my] = st.born ? presentedOffset(host, root) : [0, 0];
-      const lx0 = Math.max(hb.x, (top ? hb.x : band.x0) + mx), lx1 = Math.min(hb.x + hb.w, (top ? hb.x + hb.w : band.x1) + mx);
+      const lumaLead = top ? Number(host.querySelector<HTMLElement>(':scope > [data-lg-scroll]')?.dataset.lgLumaLead) || 0 : 0;
+      const lx0 = Math.max(hb.x, (top ? hb.x + lumaLead : band.x0) + mx), lx1 = Math.min(hb.x + hb.w, (top ? hb.x + hb.w : band.x1) + mx);
       st.lumaOff = lx1 - lx0 < 1;
       const cx0 = x0 + Math.floor((lx0 * dpr - x0) / 16) * 16, cx1 = x0 + Math.ceil((lx1 * dpr - x0) / 16) * 16;
       const cy0 = oy + Math.floor(((band.y0 + my) * dpr - oy) / 16) * 16, cy1 = oy + Math.ceil(((band.y1 + my) * dpr - oy) / 16) * 16;
@@ -869,20 +1132,36 @@ export class GlassRenderer {
         reaches = Math.min(band.y1, contentBottom) > Math.max(band.y0, contentTop) + .0001;
       }
       const dbg = (window as unknown as {__pocketAlpha?: number[]}).__pocketAlpha;
-      const target = pocketAlphas(style, scheme, st.glass, st.replay, this.platform), visible = style === 'hidden' || !band.attached ? 0 : style === 'hard' || reaches ? 1 : 0;
+      const target = pocketAlphas(style, pScheme, st.glass, st.replay, this.platform), visible = style === 'hidden' || !band.attached ? 0 : style === 'hard' || reaches ? 1 : 0;
       const reattached = st.attached !== band.attached;
       st.attached = band.attached;
+      const atOnce = scroll?.dataset.lgEdgeAtOnce, snap = atOnce !== undefined && atOnce !== st.atOnce;
+      st.atOnce = atOnce;
+      const latchAt = Math.max(now, st.latchAt ?? now);
       for (const [spring, v] of [[st.replayAlpha, target.replay], [st.blackAlpha, target.black], [st.visibility, visible]] as const)
-        if (restyled || reattached && spring === st.visibility) spring.set(v, now); else spring.retarget(v, now);
+        if (restyled || (reattached || snap) && spring === st.visibility) spring.set(v, now); else spring.retarget(v, spring === st.visibility ? now : latchAt);
       const vis = st.visibility.sample(now), ra = st.replayAlpha.sample(now), ba = st.blackAlpha.sample(now);
       if (!vis.settled || !ra.settled || !ba.settled) moving = true;
       const a = dbg ? {replay: dbg[1], black: dbg[2]} : {replay: ra.value, black: ba.value};
       if (trace) trace.pockets[id] = {scroll: scroll ? +scroll.scrollTop.toFixed(2) : null, vel: +st.velocity.toFixed(4), latch: st.replay, reaches, visible: +vis.value.toFixed(4), replay: +ra.value.toFixed(4), black: +ba.value.toFixed(4), glass: st.glass};
       if (st.inherited && ra.settled && ba.settled) st.inherited = false;
-      const fstyle = pocketFloatingStyle(scheme, visible > 0, st.inherited ? (ba.value * 2 > pocketAlphas(style, scheme, st.glass, false, this.platform).black ? 1 : 0) : st.darkening);
-      for (const el of band.floating) if (el.dataset.lgFloatingStyle !== fstyle) { el.dataset.lgFloatingStyle = fstyle; el.style.setProperty('--lg-floating', fstyle === 'dark' ? '#fff' : '#000'); }
+      const fstyle = pocketFloatingStyle(pScheme, visible > 0, st.inherited ? (ba.value * 2 > pocketAlphas(style, pScheme, st.glass, false, this.platform).black ? 1 : 0) : st.darkening);
+      const ink = fstyle === 'dark' ? 1 : 0, shown = visible > 0;
+      st.floating ??= criticalSpring(this.platform.pocket.springs.alpha, ink);
+      if (st.floating.target !== ink) {
+        if (st.floatingVisible === shown && !st.inherited && st.latchAt !== undefined) st.floating.retarget(ink, Math.max(now, st.latchAt + this.platform.pocket.springs.floatingDelay));
+        else st.floating.set(ink, now);
+      }
+      st.floatingVisible = shown;
+      const fl = st.floating.sample(now);
+      if (!fl.settled) moving = true;
+      const level = Math.round(Math.min(1, Math.max(0, fl.value)) * 255), color = level === 255 ? '#fff' : level === 0 ? '#000' : `rgb(${level}, ${level}, ${level})`;
+      for (const el of band.floating) {
+        if (el.dataset.lgFloatingStyle !== fstyle) el.dataset.lgFloatingStyle = fstyle;
+        if (el.style.getPropertyValue('--lg-floating') !== color) el.style.setProperty('--lg-floating', color);
+      }
       const floats = band.floating.length > 0, inset = floats ? 0 : Math.min(10, (band.y1 - band.y0) / 2);
-      const contourY = (top ? band.y1 - inset : band.y0 + inset) * dpr;
+      const contourY = (top ? by1 - inset : band.y0 + inset) * dpr;
       const frame: PocketFrame = {rect: [x0, y0, x1 - x0, y1 - y0], style, blur: floats, top, grid: top ? [(hb.x - 120) * dpr, (hb.y - 120) * dpr] : [(hb.x - 65 - 120) * dpr, contourY - 120 * dpr], contour: [(hb.x - 65) * dpr, contourY, (hb.x + hb.w + 65) * dpr],
         radius: (floats ? 18 : 24) * dpr, dpr, opacity: dbg ? dbg[0] : vis.value, replay: a.replay, black: a.black, luma: [cx0, cy0, cx1 - cx0, cy1 - cy0]};
       pocketFrames.set(id, {frame, scroll, host});
@@ -901,7 +1180,7 @@ export class GlassRenderer {
     const groups = new Map<HTMLElement, {first: number; last: number; saved: GroupSaved | null; done: boolean}>(), itemIndex = new Map(items.map((it, i) => [it, i]));
     const identity = new Map<HTMLElement, boolean>(), isIdentity = (el: HTMLElement) => {
       let v = identity.get(el);
-      if (v === undefined) { const o = presentationOf(el)?.opacity ?? 1; identity.set(el, v = !(o < 1) && !el.dataset.lgCard && !el.hasAttribute('data-lg-below-card')); }
+      if (v === undefined) { const o = presentationOf(el)?.opacity ?? 1; identity.set(el, v = !(o < 1) && !el.dataset.lgCard && !el.hasAttribute('data-lg-below-card') && el.dataset.lgGroup !== 'clip'); }
       return v;
     };
     items.forEach((it, i) => {
@@ -989,6 +1268,8 @@ export class GlassRenderer {
     };
 
     this.backdrops.flush();
+    this.edges.flush();
+    this.bgExt.flush();
     for (const x of this.shapeTextures) x.destroy();
     this.shapeTextures = [];
     const glyphTexture = (url: string) => {
@@ -1080,13 +1361,14 @@ export class GlassRenderer {
     let consumer = -1;
     const noLayers = !!(window as unknown as {__glassNoLayers?: boolean}).__glassNoLayers;
     const layerOf = (el: Element) => (noLayers ? null : el.closest<HTMLElement>('[data-lg-layer]'));
+    const layerGlass = (h: HTMLElement) => { for (let e = h.parentElement?.closest<HTMLElement>('.lg-glass'); e; e = e.parentElement?.closest<HTMLElement>('.lg-glass')) if (glassItems.has(e)) return e; return null; };
     const placedItems: {el: HTMLElement; m: DOMMatrix; w: number; h: number; owner: HTMLElement}[] = [];
     const itemTexture = (host: HTMLElement) => {
       const w = host.querySelector<HTMLElement>(':scope > [data-lg-item]');
       if (!w) return null;
       const src = (w as unknown as {__lgSource?: Element}).__lgSource;
       usedEls.add(w); if (src) usedEls.add(src);
-      return this.snapshot(w, dpr, changed) ?? (src ? this.snapshots.get(src)?.tex ?? null : null);
+      return this.snapshot(w, dpr, changed, true, enc) ?? (src ? this.snapshots.get(src)?.tex ?? null : null);
     };
     const itemAt = (host: HTMLElement, o: (typeof items)[number] | null) => {
       const fe = o ? o.g.el : root, f = frameOf(fe), h = inFrame(host, fe), [cx, cy] = toCanvas(f, h.x + h.w / 2, h.y + h.h / 2);
@@ -1098,6 +1380,7 @@ export class GlassRenderer {
     };
     const drawItemsNow = (scope: HTMLElement, o: (typeof items)[number] | null, s: number[]) => {
       for (const w of scope.querySelectorAll<HTMLElement>('[data-lg-item]')) {
+        if (w.closest('canvas') !== canvas) continue;
         const host = w.parentElement!;
         if ((o ? host.closest('.lg-glass') !== o.g.el : !!host.closest('.lg-glass'))) continue;
         const at = itemAt(host, o), [lw, lh] = borderBoxSize(w);
@@ -1148,6 +1431,7 @@ export class GlassRenderer {
         if (this.offscreen?.width !== W || this.offscreen?.height !== H) { this.offscreen?.destroy(); this.offscreen = this.device.createTexture({size: [W, H], format: 'rgba8unorm', usage: TEX_USAGE_OF()}); this.writes.track(this.offscreen); }
         const O = this.offscreen!;
         enc.beginRenderPass({colorAttachments: [{view: O.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]}).end();
+        if (samplePending) refreshSample();
         const scene = t.scene;
         t.scene = O; offscreen++; bare = contentOnly === 1;
         try { drawOne(it); } finally { offscreen--; bare = false; t.scene = scene; }
@@ -1174,7 +1458,7 @@ export class GlassRenderer {
       }
       if (!portalSpec) for (const v of host.querySelectorAll<HTMLElement>('.lg-vibrant')) {
         const tone = v.dataset.lgTone as Tone | undefined, src = (v as unknown as {__lgSource?: Element}).__lgSource;
-        const fg = this.snapshot(v, dpr, changed) ?? (src ? this.snapshots.get(src)?.tex : undefined);
+        const fg = this.snapshot(v, dpr, changed, true, enc) ?? (src ? this.snapshots.get(src)?.tex : undefined);
         usedEls.add(v); if (src) usedEls.add(src);
         if (!fg || !tone) continue;
         const vb = placeIn(v, fe), [vx, vy] = toCanvas(frame, vb.x + vb.w / 2, vb.y + vb.h / 2).map((c) => c * dpr);
@@ -1259,13 +1543,13 @@ export class GlassRenderer {
     prof.at('page');
     pass(t.scene, 'clear', (p) => {
       if (!rootTex) return;
-      p.setPipeline(this.pipes.quad);
-      p.setBindGroup(0, group(this.pipes.quad, [view(rootTex), this.sampler, buf(0, 32)]));
+      p.setPipeline(this.pipes.quadStraight);
+      p.setBindGroup(0, group(this.pipes.quadStraight, [view(rootTex), this.sampler, buf(0, 32)]));
       p.draw(6);
     });
     drawItems(root, null, [0, 0, W, H]);
-    if (!noLayers) for (const h of root.querySelectorAll<HTMLElement>('[data-lg-layer]')) if (!h.closest('.lg-glass')) drawLayer(h, null, [0, 0, W, H], scheme, true);
-    if (items.some((it) => it.g.kind === 'glass')) refreshSample();
+    if (!noLayers) for (const h of root.querySelectorAll<HTMLElement>('[data-lg-layer]')) if (h.closest('canvas') === canvas && !h.closest('.lg-glass')) drawLayer(h, null, [0, 0, W, H], scheme, true);
+    if (glassRegions.length) samplePending = true;
 
     const drawn: Rect[] = [];
     const runEdges = (at: (typeof items)[number] | null) => {
@@ -1276,18 +1560,38 @@ export class GlassRenderer {
           if (g.done || !g.saved || g.last >= i || scrolls.some((sc) => sc.contains(el)) !== inside) continue;
           g.done = true;
           const opacity = presentationOf(el)?.opacity ?? 1, card = el.dataset.lgCard ? Number(el.dataset.lgCard) : null, b = card !== null ? layoutBox(el, root) : null;
+          const clipRound = el.dataset.lgGroup === 'clip' ? el.dataset.lgClipRound?.split(' ').map(Number) : undefined;
+          const clipB = clipRound?.length === 4 && clipRound.some((r) => r > 0) ? layoutBox(el, root) : null;
           const over = el.hasAttribute('data-lg-below-card') ? el.closest('[data-lg-nav-stack]')?.querySelector<HTMLElement>('[data-lg-card]') ?? null : null, ob = over ? layoutBox(over, root) : null;
           const was = prof.at('group');
           this.groupGPU.composite(enc, t.scene, g.saved, {opacity: Number.isFinite(opacity) ? opacity : 1,
             under: ob ? {rect: [ob.x * dpr, ob.y * dpr, ob.w * dpr, ob.h * dpr], radius: Number(over!.dataset.lgCard) * dpr} : undefined,
-            card: b ? {rect: [b.x * dpr, b.y * dpr, b.w * dpr, b.h * dpr], radius: card! * dpr, shadow: [.04, 12 * dpr, -3 * dpr]} : undefined});
-          refreshSample(); drawn.length = 0;
+            card: b ? {rect: [b.x * dpr, b.y * dpr, b.w * dpr, b.h * dpr], radius: card! * dpr, shadow: [.04, 12 * dpr, -3 * dpr]} : undefined,
+            clip: clipB ? {rect: [clipB.x * dpr, clipB.y * dpr, clipB.w * dpr, clipB.h * dpr], radii: clipRound!.map((r) => r * dpr) as [number, number, number, number]} : undefined});
+          samplePending = true; drawn.length = 0;
           prof.at(was);
         }
       };
       finish(true);
+      for (const sc of scrolls) {
+        const exts = sc.querySelectorAll<HTMLElement>('[data-lg-bg-ext]');
+        if (!exts.length) continue;
+        const sb = layoutBox(sc, root);
+        for (const el of exts) {
+          if (el.closest('canvas') !== canvas || el.closest('[data-lg-hidden]')) continue;
+          const eb = layoutBox(el, root);
+          const seamPx = eb.x * dpr, splitPx = Math.ceil(seamPx);
+          const dstX0 = Math.max(0, Math.floor(sb.x * dpr)), dstX1 = Math.min(W, splitPx);
+          const srcX0 = Math.max(0, splitPx), srcX1 = Math.min(W, Math.ceil((eb.x + eb.w) * dpr));
+          const cy0 = Math.max(sb.y, eb.y), cy1 = Math.min(sb.y + sb.h, eb.y + eb.h);
+          const y0 = Math.max(0, Math.floor(cy0 * dpr)), y1 = Math.min(H, Math.ceil(cy1 * dpr));
+          if (dstX1 <= dstX0 || srcX1 <= srcX0 || y1 <= y0) continue;
+          this.bgExt.encode(enc, {target: t.scene, src: [srcX0, y0, srcX1 - srcX0, y1 - y0], dst: [dstX0, y0, dstX1 - dstX0, y1 - y0], seam: seamPx, sourceWidth: eb.w * dpr, dpr});
+          samplePending = true; drawn.length = 0;
+        }
+      }
       const was = prof.at('pocket');
-      for (const id of ending) if (this.pocketGPU.edge(enc, id, t.scene, pocketFrames.get(id)!.frame)) { refreshSample(); drawn.length = 0; }
+      for (const id of ending) if (this.pocketGPU.edge(enc, id, t.scene, pocketFrames.get(id)!.frame)) { samplePending = true; drawn.length = 0; }
       prof.at(was);
       pocketEnds.delete(at);
       finish(false);
@@ -1304,13 +1608,57 @@ export class GlassRenderer {
       if (!offscreen && inPortal(it.g.el)) return;
       const uk = !offscreen ? it.g.el.closest('[data-lg-under]')?.getAttribute('data-lg-under') : null;
       if (uk != null) underTexture(uk);
+      if (it.g.kind === 'root') {
+        const child = it.g.child?.();
+        const tex = child?.sceneTexture() ?? null;
+        const sx0 = Math.max(0, Math.floor(it.clip.x * dpr)), sy0 = Math.max(0, Math.floor(it.clip.y * dpr));
+        const sx1 = Math.min(W, Math.ceil((it.clip.x + it.clip.w) * dpr)), sy1 = Math.min(H, Math.ceil((it.clip.y + it.clip.h) * dpr));
+        if (tex && sx1 > sx0 && sy1 > sy0) {
+          prof.at('nested root');
+          const cr = it.g.el.dataset.lgClipRound?.split(' ').map(Number);
+          const clipRound = cr?.length === 4 && cr.some((r) => r > 0) ? (cr.map((r) => r * dpr * Math.min(it.sx, it.sy)) as [number, number, number, number]) : null;
+          const fade = 1 - presentedOpacity(it.g.el, root), rounded = clipRound ?? (fade > 0 ? [0, 0, 0, 0] : null);
+          const sameSize = tex.width === Math.max(1, Math.round(it.box.w * dpr)) && tex.height === Math.max(1, Math.round(it.box.h * dpr));
+          if (!sameSize) child?.invalidate();
+          const unscaled = it.sx === 1 && it.sy === 1 && sameSize;
+          const x = unscaled ? Math.round((it.cx - it.box.w / 2) * dpr) : (it.cx - (it.box.w / 2) * it.sx) * dpr;
+          const y = unscaled ? Math.round((it.cy - it.box.h / 2) * dpr) : (it.cy - (it.box.h / 2) * it.sy) * dpr;
+          const w = unscaled ? tex.width : it.box.w * it.sx * dpr;
+          const h = unscaled ? tex.height : it.box.h * it.sy * dpr;
+          if (rounded) {
+            const u = this.uniformPool.take(320);
+            this.device.queue.writeBuffer(u, 0, new Float32Array([W, H, x + w / 2, y + h / 2, w / 2, h / 2, 0, 0]));
+            this.device.queue.writeBuffer(u, 256, new Float32Array([x, y, w, h, ...rounded, fade, 0, 0, 0, 0, 0, 0, 0]));
+            pass(t.scene, 'load', (p) => {
+              p.setScissorRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+              p.setPipeline(this.pipes.quadRounded);
+              p.setBindGroup(0, group(this.pipes.quadRounded, [view(tex), this.sampler, {buffer: u, offset: 0, size: 32}, {buffer: u, offset: 256, size: 64}]));
+              p.draw(6);
+            });
+          } else if (unscaled) {
+            const cx0 = Math.max(sx0, x), cy0 = Math.max(sy0, y);
+            const cx1 = Math.min(sx1, x + tex.width), cy1 = Math.min(sy1, y + tex.height);
+            if (cx1 > cx0 && cy1 > cy0)
+              enc.copyTextureToTexture({texture: tex, origin: [cx0 - x, cy0 - y]}, {texture: t.scene, origin: [cx0, cy0]}, [cx1 - cx0, cy1 - cy0]);
+          } else {
+            pass(t.scene, 'load', (p) => {
+              p.setScissorRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+              p.setPipeline(this.pipes.quad);
+              p.setBindGroup(0, group(this.pipes.quad, [view(tex), this.sampler, buf(2 + items.indexOf(it) * 2, 32)]));
+              p.draw(6);
+            });
+          }
+          if (!offscreen && consumer < 0) drawn.push(it.reach);
+        }
+        return;
+      }
       if (it.g.kind === 'vibrant') {
         if (layerOf(it.g.el)) return;
-        const given = it.g.el.closest<HTMLElement>('[data-lg-scheme]')?.dataset.lgScheme;
-        drawVibrant(it, given === 'light' || given === 'dark' ? given : scheme);
+        const given = it.g.el.closest<HTMLElement>('[data-lg-scheme]')?.dataset.lgScheme, vScheme: GlassScheme = dark ? 'dark' : 'light';
+        drawVibrant(it, given === 'light' || given === 'dark' ? given : vScheme);
         const c = it.clip, sx = Math.max(0, Math.floor(c.x * dpr)), sy = Math.max(0, Math.floor(c.y * dpr));
         const ex = Math.min(W, Math.ceil((c.x + c.w) * dpr)), ey = Math.min(H, Math.ceil((c.y + c.h) * dpr));
-        if (ex > sx && ey > sy) drawGlyphs(it, [sx, sy, ex - sx, ey - sy], scheme, true);
+        if (ex > sx && ey > sy) drawGlyphs(it, [sx, sy, ex - sx, ey - sy], vScheme, true);
         return;
       }
       const isGlass = it.g.kind === 'glass';
@@ -1357,7 +1705,7 @@ export class GlassRenderer {
         drawn.length = 0; drawn.push(...reach);
         return;
       }
-      if (isGlass && !offscreen && consumer < 0 && drawn.some((r) => reach.some((m) => overlaps(r, m)))) {
+      if (isGlass && !offscreen && consumer < 0 && (samplePending || drawn.some((r) => reach.some((m) => overlaps(r, m))))) {
         refreshSample();
         drawn.length = 0;
       }
@@ -1379,7 +1727,8 @@ export class GlassRenderer {
       if (isGlass && surfaces.length && surfaces.every((e) => e.rect.y + e.rect.h <= -out || e.rect.y >= H + out || e.rect.x + e.rect.w <= -out || e.rect.x >= W + out)) return;
       if (isGlass) ((window as unknown as {__glassElements?: Record<string, number[][]>}).__glassElements ??= {})[owner!.id] = surfaces.map((e) => [e.rect.x, e.rect.y, e.rect.w, e.rect.h]);
       const bd = it.g.container?.backdrop, bdBox = bd ? layoutBox(bd, root) : null;
-      const ownScheme = (isGlass && it.g.container?.scheme) || scheme;
+      const gScheme: GlassScheme = dark ? 'dark' : 'light';
+      const ownScheme = (isGlass && it.g.container?.scheme) || gScheme;
       const {glass: fade, materialize: grow, dematerialize: shrink} = isGlass ? presentedGlass(members[0].g.el, root) : {glass: 1, materialize: null, dematerialize: 1};
       const unscale = isGlass && it.g.variant === 'sheet' ? it.sx : 1;
       if (unscale !== 1) for (const e of surfaces) { e.radius /= unscale; if (e.bottomRadius !== undefined) e.bottomRadius /= unscale; }
@@ -1418,14 +1767,18 @@ export class GlassRenderer {
       const lookId = glass ? lookOf(glass.id) : '';
       if (glass && !tracksGlassLuma) this.appearances.delete(lookId);
       const host = glass && tracksGlassLuma && it.g.variant !== 'clear' ? pocketOf(members[0].g.el) : null, inPocket = host ? pocketKey(host) : null;
-      if (glass && drawGlass && it.g.variant !== 'clear' && tracksGlassLuma) {
+      const tintedPocket = platform.diffusion.increased && !!inPocket;
+      if (glass && tintedPocket) this.appearances.delete(lookId);
+      if (glass && drawGlass && it.g.variant !== 'clear' && tracksGlassLuma && !tintedPocket) {
         let a = this.appearances.get(lookId);
-        const kept = a && a.pocket !== inPocket ? a.outputs : null;
+        const kept = a && a.pocket !== inPocket ? a.outputs : null, ownSum = a && a.pocket !== inPocket && !inPocket ? a.ownSum : undefined;
         if (a && a.pocket !== inPocket) { this.appearances.delete(lookId); a = undefined; }
         if (!a) {
           const app = createWebToolbarMaterialAppearance(() => (this.source.dark() ? 'dark' : 'light')) as unknown as Appearance;
           a = {app, epoch: app.beginFeedbackSource(), feedbackId: 0, pocket: inPocket, outputs: members[0].g.el.hasAttribute('data-lg-uikit-platter') ? kept ?? createMaterialOutputSpring() : null, lumaAt: (Math.floor((glassClock() ?? performance.now()) / this.platform.pocket.interval) + 1) * this.platform.pocket.interval, timer: null, tone: null};
           this.appearances.set(lookId, a);
+          if (ownSum && a.outputs) { const snap = a.app.snapshot(); a.app.accept({sum: ownSum, generation: {feedbackID: ++a.feedbackId, backgroundColorScheme: snap.systemColorScheme,
+            materialAppearanceEpoch: snap.systemAppearanceEpoch, requestedFrame: this.stats.frames}}, a.epoch, {filteredLuminance: quantizeLuma(lumaNotification(ownSum, 1), this.platform)}); }
         }
         look = a.app.advance(now);
         if (look.animationActive) moving = true;
@@ -1434,19 +1787,20 @@ export class GlassRenderer {
       const debug = window as unknown as {__glassLooks?: Record<string, unknown>; __glassForceLuminance?: number};
       if (glass && look) (debug.__glassLooks ??= {})[glass.id] = look;
       const forced = typeof debug.__glassForceLuminance === 'number' ? debug.__glassForceLuminance : null;
-      const pid = glass && look ? this.appearances.get(lookId)?.pocket ?? null : null, pocket = pid ? this.pockets.get(pid) ?? null : null, hard = pocket?.style === 'hard';
-      const pm = pocket ? pocket.material.advance(now) : null;
+      const pid = glass && (look || tintedPocket) ? (tintedPocket ? inPocket : this.appearances.get(lookId)?.pocket ?? null) : null, pocket = pid ? this.pockets.get(pid) ?? null : null, hard = pocket?.style === 'hard';
+      const pm = pocket && !tintedPocket ? pocket.material.advance(now) : null;
       if (pm?.moving) moving = true;
       if (trace && glass && look) trace.glasses[glass.id] = {pocket: pid, scheme: look.colorScheme, own: look.luminance, luminance: pm ? pm.luminance : null, fill: pm ? pm.fill : null, forced};
       const entry = glass && look ? this.appearances.get(lookId) ?? null : null, outputs = entry?.outputs ?? null;
-      const fallback = pocket ? (() => { const L = this.source.dark() ? 0 : 1; return hard ? L : pocketLuminance(pocket.glass, L, pocket.darkening, this.platform); })() : null;
+      const fallback = pocket && !tintedPocket ? (() => { const L = gScheme === 'dark' ? 0 : 1; return hard ? L : pocketLuminance(pocket.glass, L, pocket.darkening, this.platform); })() : null;
       const destination = pm ? pm.target ?? fallback : look?.targetLuminance ?? null;
       if (outputs) outputs.response = pm ? this.platform.luminance.outputSpring.pocket : this.platform.luminance.outputSpring.own;
       if (outputs && outputs.advance(now)) moving = true;
       const adapted = look ? {scheme: look.colorScheme,
         materialComposite: outputs ? look.targetComposite.flatMap((weight, i) => weight ? [{colorScheme: i ? 'dark' as const : 'light' as const, weight}] : []) : look.materialComposite,
         luminance: forced ?? (outputs ? destination ?? null : pm ? pm.luminance ?? look.luminance : look.luminance), outputs: outputs && destination !== null && destination !== undefined ? outputs : null,
-        pocket: pocket ? {fill: hard ? 0 : pm!.fill, frost: hard ? 2 : 1} : null} : {};
+        pocket: pocket ? {fill: hard ? 0 : pm!.fill, frost: hard ? 2 : 1} : null}
+        : pocket ? {pocket: {fill: 0, frost: hard ? 2 : 1}} : {};
       if (trace && glass && look && 'luminance' in adapted) (trace.glasses[glass.id] as Record<string, unknown>).material = adapted.luminance;
       if (glass && drawGlass && lens) {
         prof.at('lens');
@@ -1460,12 +1814,18 @@ export class GlassRenderer {
       }
       const drawMat = !!mat && drawGlass && this.passes.ready(mat.id);
       prof.at('material');
+      const c0 = members[0].clip as ClipRect, rounds = isGlass && c0.r && members.every((m) => m.clip.x === c0.x && m.clip.y === c0.y && m.clip.w === c0.w && m.clip.h === c0.h)
+        && c0.r.some((r, k) => { if (r <= 0) return false; const E = r * 1.5286649465560913, x = k === 1 || k === 2 ? c0.x + c0.w - E : c0.x, y = k >= 2 ? c0.y + c0.h - E : c0.y;
+          return members.some((m) => overlaps(m.reach, {x, y, w: E, h: E})); });
+      const roundSaved = rounds ? this.groupGPU.save(enc, t.scene) : null;
       const fadeSaved = glass && drawGlass && fade < 1 ? this.groupGPU.save(enc, t.scene) : null;
-      if (glass && drawGlass)
+      if (glass && drawGlass) {
         this.passes.encode(enc, {...glass, ...adapted, platform: this.platform, ...(lens ? {variant: 'lens', lens: {h: lens.large ? lens.large.H : lens.recipe, tint: lens.tint, shadow: lens.shadow ?? null, large: !!lens.large, q: lens.large?.q ?? 1}} : null), backdrop: t.sample, materialPath: this.materialPath(glass, surfaces, now / 1000), tracks: tracksGlassLuma,
           noLuminance: largest.g.tracksLuma === false,
           layoutShortSide: members.some((m) => m.g.flex && !m.g.flex.idle && m.g.el.hasAttribute('data-lg-uikit-platter')) ? Math.min(largest.box.w, largest.box.h) : null,
           sampleClip: [clip.x * dpr, clip.y * dpr, (clip.x + clip.w) * dpr, (clip.y + clip.h) * dpr]});
+        if (outputs?.moving) moving = true;
+      }
       if (glass && drawGlass && lens) this.lens.fade(enc, {target: t.scene, sample: t.sample, rect: glass.rect, dpr, frame: lens});
       if (drawMat) {
         this.passes.encodeHighlight(enc, {...glass, ...adapted, platform: this.platform});
@@ -1473,6 +1833,7 @@ export class GlassRenderer {
           sampleClip: [clip.x * dpr, clip.y * dpr, (clip.x + clip.w) * dpr, (clip.y + clip.h) * dpr]});
       }
       const glassScheme: GlassScheme = look?.colorScheme ?? ownScheme;
+      let highlightComposite: {colorScheme: 'light' | 'dark'; weight: number}[] | undefined;
       if (glass && look) {
         const e = this.appearances.get(lookId);
         const target = look.colorScheme === 'dark' ? 1 : 0;
@@ -1491,38 +1852,36 @@ export class GlassRenderer {
             if (Math.abs(st.w - target) < 1e-4 && Math.abs(st.spring.velocity[0]) < 1e-3) { st.w = target; st.spring = null; } else moving = true;
           }
           w = st.w;
+          const cw = Math.max(0, Math.min(1, w));
+          highlightComposite = cw < 1e-4 ? [{colorScheme: 'light', weight: 1}] : cw > 1 - 1e-4 ? [{colorScheme: 'dark', weight: 1}] : [{colorScheme: 'light', weight: 1 - cw}, {colorScheme: 'dark', weight: cw}];
         } else w = look.materialComposite.reduce((a, c) => a + (c.colorScheme === 'dark' ? c.weight : 0), 0);
         for (const m of members) toneWeights.set(m.g.el, {scheme: look.colorScheme, w: Math.max(0, Math.min(1, w))});
       }
       prof.at('tints');
       const tintAt = shrink * (grow ?? 1), tintSaved = glass && drawGlass && tintPasses.size && tintAt < 1 ? this.groupGPU.save(enc, t.scene) : null;
       if (glass && drawGlass && tintPasses.size) this.passes.encodeTints(enc, {...glass, tints: [...tintPasses.values()].map(({member: m, own}) => ({
-        matrix: m.g.disabled && m.g.prominent ? (m.g.bar ? barDisabledTintMatrix(tintOf(m)!, scheme, glassScheme, this.platform) : disabledTintMatrix(scheme, glassScheme, this.platform)) : tintMatrix(tintOf(m)!, scheme, glassScheme, this.platform), own: partial ? own : null}))});
+        matrix: m.g.disabled && m.g.prominent ? (m.g.bar ? barDisabledTintMatrix(tintOf(m)!, gScheme, glassScheme, this.platform) : disabledTintMatrix(gScheme, glassScheme, this.platform)) : tintMatrix(tintOf(m)!, gScheme, glassScheme, this.platform), own: partial ? own : null}))});
       if (tintSaved) this.groupGPU.composite(enc, t.scene, tintSaved, {opacity: tintAt});
       if (fadeSaved) this.groupGPU.composite(enc, t.scene, fadeSaved, {opacity: fade});
       prof.at('content');
-      for (const m of members) {
-        const tint = tintOf(m);
-        const paletteKey = `${glassScheme}/${m.g.prominent ? tint : ''}/${m.g.disabled ? 'off' : ''}` as GlassScheme;
-        if (!isGlass || this.schemes.get(m.g.el) === paletteKey) continue;
-        this.schemes.set(m.g.el, paletteKey);
-        const vars = paletteVars(glassScheme, this.platform);
-        if (m.g.prominent && tint) vars['--lg-label'] = m.g.bar ? barProminentLabel(glassScheme) : prominentLabel(tint, glassScheme);
-        if (m.g.disabled && !m.g.bar) vars['--lg-label'] = disabledLabel(glassScheme, this.platform);
-        for (const [key, val] of Object.entries(vars)) m.g.el.style.setProperty(key, val);
-        m.g.el.dataset.glassScheme = glassScheme;
-      }
+      if (isGlass) for (const m of members) this.applyGlassPalette(m.g, glassScheme, platform);
       members.forEach((m) => {
         prof.at(isGlass ? 'content' : 'content (plain item)');
         const s = scissorOf(m.clip);
-        const shaped = m.g.el.dataset.lgClip !== undefined && !!m.g.motion && (typeof m.g.motion.shape === 'number' ? m.g.motion.shape !== 1 : m.g.motion.shape[0] !== 1 || m.g.motion.shape[1] !== 1);
+        const shaped = m.g.el.dataset.lgClip !== undefined && (m.g.el.dataset.lgClip === 'always' || (!!m.g.motion && (typeof m.g.motion.shape === 'number' ? m.g.motion.shape !== 1 : m.g.motion.shape[0] !== 1 || m.g.motion.shape[1] !== 1)));
         const clipped = !!(glass && drawGlass && s && ((m.g.flex && !m.g.flex.idle) || shaped) && this.passes.contentBefore(enc, {id: glass.id, target: t.scene, region: s}));
         const ownLayer = isGlass && !!s && !!layerOf(m.g.el) && m.g.el.dataset.lgLayer !== undefined;
         const outs = isGlass && s ? [...m.g.el.querySelectorAll<HTMLElement>('[data-lg-dest-out]')] : [];
         const outSaved = outs.length ? this.groupGPU.save(enc, t.scene) : null;
         const blur = !isGlass ? presentationOf(m.g.el)?.blur ?? 0 : 0;
         const backdrop = !isGlass && s ? m.g.el.dataset.lgBackdrop : undefined;
-        if (backdrop !== undefined) {
+        const edge = !isGlass && s ? m.g.el.dataset.lgSheetEdge : undefined;
+        if (edge !== undefined) {
+          const w = m.box.w * m.sx, h = m.box.h * m.sy;
+          const v = edge.split(' ').map(Number);
+          this.edges.encode(enc, {target: t.scene, scale: Math.min(m.sx, m.sy) * dpr, radii: v, amount: v[4] ?? 1,
+            shape: {x: (m.cx - w / 2) * dpr, y: (m.cy - h / 2) * dpr, w: w * dpr, h: h * dpr}});
+        } else if (backdrop !== undefined) {
           const spec = JSON.parse(backdrop) as BackdropSpec, w = m.box.w * m.sx, h = m.box.h * m.sy, x = m.cx - w / 2, y = m.cy - h / 2;
           const [cx, cy, cw, ch] = spec.capture ?? [0, 0, m.box.w, m.box.h];
           layerIds.add(m.g.el);
@@ -1548,9 +1907,10 @@ export class GlassRenderer {
         } else if (m.fg && s && !ownLayer && quadIn(m, s))
           pass(t.scene, 'load', (p) => {
             const q = quadIn(m, s)!;
+            const pipe = m.straight ? this.pipes.quadStraight : this.pipes.quad;
             p.setScissorRect(q[0], q[1], q[2], q[3]);
-            p.setPipeline(this.pipes.quad);
-            p.setBindGroup(0, group(this.pipes.quad, [view(m.fg!), this.sampler, buf(2 + items.indexOf(m) * 2, 32)]));
+            p.setPipeline(pipe);
+            p.setBindGroup(0, group(pipe, [view(m.fg!), this.sampler, buf(2 + items.indexOf(m) * 2, 32)]));
             p.draw(6);
           });
         if (isGlass && s) drawItems(m.g.el, m, s);
@@ -1563,7 +1923,7 @@ export class GlassRenderer {
         }
         if (isGlass) for (const vi of owned) if (ownerOf(vi) === m.g.el && !layerOf(vi.g.el)) drawVibrant(vi, glassScheme);
         if (isGlass && s) drawGlyphs(m, s, glassScheme);
-        if (isGlass && s && !noLayers) for (const h of [...(ownLayer ? [m.g.el] : []), ...m.g.el.querySelectorAll<HTMLElement>('[data-lg-layer]')]) drawLayer(h, m, s, glassScheme, false);
+        if (isGlass && s && !noLayers) for (const h of [...(ownLayer ? [m.g.el] : []), ...m.g.el.querySelectorAll<HTMLElement>('[data-lg-layer]')]) if (h === m.g.el || layerGlass(h) === m.g.el) drawLayer(h, m, s, glassScheme, false);
         if (clipped) this.passes.contentMask(enc, {id: glass!.id, target: t.scene, region: s});
         if (outSaved) {
           prof.at('content dest-out');
@@ -1572,7 +1932,7 @@ export class GlassRenderer {
             if (!(b.w > 0 && b.h > 0)) continue;
             this.groupGPU.composite(enc, t.scene, outSaved, {opacity: 1, under: {rect: [(b.x + m.tx) * dpr, (b.y + m.ty) * dpr, b.w * dpr, b.h * dpr], radius: (Math.min(b.w, b.h) / 2) * dpr}});
           }
-          refreshSample();
+          samplePending = true;
         }
       });
       const glows = (after: boolean) => { if (glass && drawGlass) for (const e of surfaces) {
@@ -1589,24 +1949,43 @@ export class GlassRenderer {
       if (glowSaved) this.groupGPU.composite(enc, t.scene, glowSaved, {opacity: glowAt});
       prof.at(lens ? 'lens' : 'highlight');
       if (glass && drawGlass && lens) { const field = this.passes.field(glass.id); if (field) this.lens.encode(enc, {target: t.scene, rect: glass.rect, field, dpr, frame: lens, scale: [it.sx, it.sy], source: routeBase ?? undefined}); }
-      else if (drawMat) this.passes.encodeHighlight(enc, {...mat!, ...adapted, platform: this.platform});
-      else if (glass && drawGlass) this.passes.encodeHighlight(enc, {...glass, ...adapted, platform: this.platform});
+      else if (drawMat) this.passes.encodeHighlight(enc, {...mat!, ...adapted, ...(highlightComposite ? {materialComposite: highlightComposite} : null), platform: this.platform});
+      else if (glass && drawGlass) this.passes.encodeHighlight(enc, {...glass, ...adapted, ...(highlightComposite ? {materialComposite: highlightComposite} : null), platform: this.platform});
       glows(true);
+      if (roundSaved) this.groupGPU.composite(enc, t.scene, roundSaved, {opacity: 1, clip: {rect: [c0.x * dpr, c0.y * dpr, c0.w * dpr, c0.h * dpr], radii: c0.r!.map((r) => r * dpr) as [number, number, number, number]}});
       if (!offscreen && consumer < 0) drawn.push(...reach);
     };
     items.forEach((it) => drawOne(it));
     runEdges(null);
 
-    for (const id of this.liveIds)
-      if (!live.has(id)) {
+    if (this.resizeSnap) {
+      const snap = this.resizeSnap, elapsed = Math.max(0, (glassClock() ?? performance.now()) - snap.at);
+      const a = Math.max(0, 1 - elapsed / snap.duration);
+      if (a > 0.001) {
+        const u = this.uniformPool.take(32);
+        this.device.queue.writeBuffer(u, 0, new Float32Array([W, H, W / 2, H / 2, W / 2, H / 2, a, 0]));
+        pass(t.scene, 'load', (p) => { p.setPipeline(this.pipes.layer); p.setBindGroup(0, group(this.pipes.layer, [view(snap.tex), this.sampler, {buffer: u, offset: 0, size: 32}])); p.draw(6); });
+        moving = true;
+      } else {
+        snap.tex.destroy();
+        this.resizeSnap = null;
+      }
+    }
+
+    const fnow = this.stats.frames;
+    for (const id of live) this.liveIds.set(id, fnow);
+    for (const [id, last] of [...this.liveIds])
+      if (!live.has(id) && fnow - last > 120) {
         this.passes.release(id);
         this.appearances.delete(id);
         forgetDebug(id);
+        this.liveIds.delete(id);
       }
-    this.liveIds = live;
 
-    prof.at('present');
-    pass(this.ctx.getCurrentTexture().createView(), 'clear', (p) => fullscreen(p, this.pipes.present, [view(t.scene), this.sampler]));
+    if (!this.source.nested) {
+      prof.at('present');
+      pass(this.ctx.getCurrentTexture().createView(), 'clear', (p) => fullscreen(p, this.pipes.present, [view(t.scene), this.sampler]));
+    }
     prof.end(enc);
     this.device.queue.submit([enc.finish()]);
     prof.submitted();
@@ -1614,25 +1993,29 @@ export class GlassRenderer {
     this.lens.endFrame();
     this.layerBlur.retain(layerIds);
     const frame = this.stats.frames;
-    this.passes.collect((id, sum) => {
+    const pinned = glassClock(), sampleLuma = pinned === undefined || pinned !== this.sampledAt;
+    if (sampleLuma) this.sampledAt = pinned;
+    if (sampleLuma) this.passes.collect((id, sum) => {
       const a = this.appearances.get(this.lookIds.get(id) ?? id);
       if (!a) return;
-      if (a.pocket) return;
+      if (a.pocket) { if (a.outputs) a.ownSum = sum; return; }
       const wall = glassClock() ?? performance.now();
       if (!this.lumaDue(a, wall)) return;
       const before = a.app.snapshot();
       const accepted = a.app.accept({sum, generation: {feedbackID: ++a.feedbackId, backgroundColorScheme: before.systemColorScheme,
         materialAppearanceEpoch: before.systemAppearanceEpoch, requestedFrame: frame}}, a.epoch, a.outputs ? {filteredLuminance: quantizeLuma(lumaNotification(sum, 1), this.platform)} : undefined);
       const after = a.app.snapshot();
-      if (accepted && (before.luminance === null || before.targetLuminance !== after.targetLuminance || before.colorScheme !== after.colorScheme || after.animationActive))
+      if (accepted && (before.luminance === null || before.targetLuminance !== after.targetLuminance || before.colorScheme !== after.colorScheme || after.animationActive)) {
         this.invalidate();
+      }
     });
-    this.pocketGPU.collect((pid, c, b) => {
+    if (sampleLuma) this.pocketGPU.collect((pid, c, b) => {
       const st = this.pockets.get(pid);
       if (!st) return;
       const host = pocketFrames.get(pid)?.host, [hx, hy] = host ? presentedOffset(host, root) : [0, 0];
       if ((hx !== 0 || hy !== 0) && (!st.born || st.lumaOff)) return;
       const wall = glassClock() ?? performance.now();
+      const slot = st.lumaAt ?? wall;
       if (!this.lumaDue(st, wall)) return;
       const lumaC = quantizeLuma(lumaNotification(c, 1), this.platform), sum = st.style === 'hard' && b ? b : c;
       const luma = sum === c ? lumaC : quantizeLuma(lumaNotification(sum, 1), this.platform);
@@ -1646,16 +2029,20 @@ export class GlassRenderer {
         glass ??= after.colorScheme;
         if (accepted && (before.luminance === null || before.targetLuminance !== after.targetLuminance || before.colorScheme !== after.colorScheme || after.animationActive)) changed = true;
       }
-      const trait = this.source.dark() ? 'dark' : 'light', ref = b && st.style !== 'hidden' ? quantizeLuma(lumaNotification(b, 1), this.platform) : undefined;
+      const trait: GlassScheme = this.source.dark() ? 'dark' : 'light', ref = b && st.style !== 'hidden' ? quantizeLuma(lumaNotification(b, 1), this.platform) : undefined;
       const replay = st.replay, darkening = pocketLumaStyle(trait, glass ?? st.glass, lumaC, st, st.velocity, ref, this.platform).darkening;
       if (!st.replay && st.velocity >= this.platform.pocket.velocityGate) this.invalidate();
+      if (replay !== st.replay) st.latchAt = Math.max(wall, slot);
       st.glass = glass ?? st.glass;
       st.material.retarget([st.style === 'hard' ? luma : pocketLuminance(st.glass, lumaC, darkening, this.platform), st.style === 'hard' || st.glass !== 'light' ? 0 : darkening]);
       const log = ((window as unknown as {__glassPockets?: Record<string, unknown[]>}).__glassPockets ??= {})[pid] ??= [];
       log.push([frame, lumaC, luma, st.replay, darkening]);
       if (Array.isArray(traceLog)) traceLog.push({pocketLuma: pid, at: +performance.now().toFixed(2), frame, lumaC, luma, latch: st.replay, darkening, ref: ref ?? null, vel: +st.velocity.toFixed(4)});
       if (log.length > 64) log.splice(0, log.length - 64);
-      if (changed || replay !== st.replay || darkening !== st.darkening) { st.darkening = darkening; this.invalidate(); }
+      if (changed || replay !== st.replay || darkening !== st.darkening) {
+        st.darkening = darkening;
+        this.invalidate();
+      }
     });
 
     const LEAD = 100;
@@ -1685,18 +2072,19 @@ export class GlassRenderer {
     const away = new DOMMatrix([1, 0, 0, 1, -1e5, -1e5]);
     for (const g of glasses) if (!items.some((it) => it.g === g)) {
       canvas.updateElementGeometry(g.el, {canvasTransform: away});
-      for (const w of g.el.querySelectorAll<HTMLElement>('[data-lg-item]')) if (w.closest('.lg-glass') === g.el) canvas.updateElementGeometry(w, {canvasTransform: away});
+      if (g.kind !== 'root') for (const w of g.el.querySelectorAll<HTMLElement>('[data-lg-item]')) if (w.closest('.lg-glass') === g.el) canvas.updateElementGeometry(w, {canvasTransform: away});
     }
     let first = false;
     for (const el of [...items.map((it) => it.g.el), ...placedItems.map((p) => p.el)]) if (!this.everPlaced.has(el)) { this.everPlaced.add(el); first = true; }
     if (first) this.source.placed?.();
     for (const [el, s] of [...this.snapshots]) {
-      if (el !== root && !glasses.some((g) => g.el === el) && !usedEls.has(el)) {
-        s.raw.destroy(); s.tex.destroy();
+      if (el !== root && (!el.isConnected || (!glasses.some((g) => g.el === el) && !usedEls.has(el) && fnow - s.seen > 180))) {
+        s.raw.destroy(); s.tex?.destroy();
         this.snapshots.delete(el);
       }
     }
 
+    for (const el of changed) if (el.isConnected) this.pendingChanged.add(el);
     this.stats.adapting = adapting;
     this.stats.frames++;
     if (this.stats.frames === 1) this.source.drawn?.();

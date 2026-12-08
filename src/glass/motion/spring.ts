@@ -71,11 +71,13 @@ export function retargetMaterial(s: MaterialSpring, target: Lanes, time: number)
 
 const TOLERANCE = 1 / 4096;
 const isColour = (v: unknown): v is {components: number[]} => !!v && typeof v === 'object' && Array.isArray((v as {components?: unknown}).components) && (v as {components: number[]}).components.length === 4;
+const isNullColour = (k: string, v: unknown) => v === null && k.endsWith('FillColor');
 function lanesOf(inputs: Inputs) {
   const keys: string[] = [], values: number[] = [];
   for (const [k, v] of Object.entries(inputs)) {
     if (typeof v === 'number' && Number.isFinite(v)) { keys.push(k); values.push(v); }
     else if (isColour(v)) { const [r, g, b, a] = v.components; keys.push(k); values.push(r * a, g * a, b * a, a); }
+    else if (isNullColour(k, v)) { keys.push(k); values.push(0, 0, 0, 0); }
   }
   return {keys: keys.join(','), values};
 }
@@ -83,6 +85,8 @@ export function outputSpring() {
   let state: FluidSpring | null = null, epoch = 0, keys: string | null = null, target: number[] | null = null, presented: number[] | null = null, now = 0;
   return {
     response: DEFAULT_SPRING.response,
+    get moving() { return state !== null; },
+    reset() { state = null; keys = null; target = null; presented = null; },
     advance(ms: number) {
       now = ms;
       if (state) {
@@ -92,7 +96,6 @@ export function outputSpring() {
       }
       return state !== null;
     },
-    get key() { return state ? `out ${now}` : `out ${target ? target.join(' ') : ''}`; },
     apply(inputs: Inputs): Inputs {
       const l = lanesOf(inputs);
       if (keys !== l.keys) { keys = l.keys; target = l.values; presented = l.values; state = null; }
@@ -111,6 +114,9 @@ export function outputSpring() {
         else if (isColour(v)) {
           const [r, g, b, a] = presented!.slice(i, i + 4); i += 4;
           out[k] = {...v, components: a > 0 ? [r / a, g / a, b / a, a] : [...v.components.slice(0, 3), 0]} as Inputs[string];
+        } else if (isNullColour(k, v)) {
+          const [r, g, b, a] = presented!.slice(i, i + 4); i += 4;
+          out[k] = a > 0 ? ({colorSpace: 'extended-sRGB', components: [r / a, g / a, b / a, a]} as Inputs[string]) : null;
         }
       }
       return out;

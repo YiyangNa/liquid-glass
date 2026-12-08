@@ -71,13 +71,23 @@ function material(a: MaterialArgs) {
   let cache = caches.get(p);
   if (!cache) caches.set(p, cache = new Map());
   const key = JSON.stringify([a.width, a.height, a.shapes, a.dpr, a.scheme, a.variant, a.luminance, a.materialComposite, a.extent, a.sourceSize, a.sourceScale, a.materialBranch,
-    a.progress, a.from, a.split, a.lens, a.frost, a.pocketFill, a.optionsDistance, a.noLuminance, a.outputs?.key ?? null]);
-  let m = cache.get(key);
-  if (m) { cache.delete(key); cache.set(key, m); return m; }
-  m = build({...a, platform: p});
-  cache.set(key, m);
-  if (cache.size > CACHE_SIZE) cache.delete(cache.keys().next().value!);
-  return m;
+    a.progress, a.from, a.split, a.lens, a.frost, a.pocketFill, a.optionsDistance, a.noLuminance]);
+  let base = cache.get(key);
+  if (base) { cache.delete(key); cache.set(key, base); }
+  else {
+    base = build({...a, outputs: null, platform: p});
+    cache.set(key, base);
+    if (cache.size > CACHE_SIZE) cache.delete(cache.keys().next().value!);
+  }
+  if (!a.outputs) return base;
+  let inputs = a.outputs.apply(base.inputs);
+  if (inputs === base.inputs) return base;
+  const filling = !p.diffusion.increased && a.pocketFill != null && (a.frost ?? 0) !== 0 && a.scheme === 'light';
+  if (filling) inputs = pocketFilled(inputs, a.pocketFill!);
+  const h = host(inputs, {dpr: a.dpr, extent: a.extent, sourceSize: a.sourceSize ?? [1, 1], sourceScale: a.sourceScale ?? 0.25, raster: (a.materialBranch ?? 'texture-sdf') === 'texture-sdf'});
+  return {...base, fields: h.fields, analyticWrapperOuterInputs: h.outer, inputs,
+    gradientOvalization: (inputs.inputBleedOpacity as number) > 0 ? p.ovalization : 0,
+    domainMaterial: {...base.domainMaterial, backdropBlurContribution: h.blur}};
 }
 function build({width, height, shapes = null, dpr, scheme, variant = 'regular', luminance = null, materialComposite = null, extent, sourceSize = [1, 1], sourceScale = 0.25,
   sourceUVTransform, sdfUVTransform, materialBranch = 'texture-sdf', progress = 1, from = null, split = null, lens = null, frost = 0, pocketFill = null, optionsDistance = null,
@@ -96,7 +106,7 @@ function build({width, height, shapes = null, dpr, scheme, variant = 'regular', 
     : blend(materialComposite.map(({colorScheme, weight}) => ({recipe: schemeRecipe(p, context(colorScheme)), weight})));
   let inputs = recipeInputs(recipe), range = outputRange(recipe);
 
-  const filling = pocketFill !== null && frost !== 0 && scheme === 'light';
+  const filling = !p.diffusion.increased && pocketFill !== null && frost !== 0 && scheme === 'light';
   if (filling) inputs = pocketFilled(inputs, pocketFill!);
   const v = p.variants[variant], vc: VariantContext = {width, height, scheme, lens};
   if (v) {

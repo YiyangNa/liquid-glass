@@ -1,13 +1,14 @@
 import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
-import {forwardCapturedClick, GlassLayer, useGlassPage} from './react';
+import {forwardCapturedClick, GlassLayer, useGlassDpr, useGlassIdiom, useGlassPage, useGlassScheme, useGlassSizeClass, useSafeArea, type Idiom} from './react';
 import {addTicker, commit, frameNow} from './frame';
 import {layoutBox} from './renderer';
-import {useMenuPresenter, type Handoff} from './menu';
+import {MENU_METRICS, useMenuPresenter, type Handoff} from './menu';
 import {spring, step, to, type Spring} from './menuMorph';
 
 type Rect = {x: number; y: number; w: number; h: number};
-const MENU_W = 250, SIDE = 16, GAP = 16, TOP = 20, LIFT_MAX = 1.15, LIFT_UP = 26, DIM = {rgb: '22, 21, 42', alpha: .21};
+const SIDE = 16, TOP = 20, LIFT_MAX = 1.15, LIFT_UP = 26;
+const IDIOM: Record<Idiom, {gap: number; align: boolean; larger: boolean; dim: {rgb: string; alpha: number}; dimDark?: {rgb: string; alpha: number}}> = {phone: {gap: 16, align: false, larger: false, dim: {rgb: '22, 21, 42', alpha: .21}}, pad: {gap: 20, align: true, larger: true, dim: {rgb: '0, 0, 0', alpha: .2}, dimDark: {rgb: '0, 0, 0', alpha: .48}}}
 const FEEDBACK = .15, CLICK_DOWN = .4, TIMEOUT = .725, SLOP = 10;
 const gravityProgress = (t: number) => (t <= FEEDBACK ? 0 : t <= CLICK_DOWN ? (t - FEEDBACK) / (CLICK_DOWN - FEEDBACK) : t / CLICK_DOWN);
 const DIM_OPEN: [number, number][] = [[0, 0], [.0056, .0421], [.0188, .1473], [.0348, .2872], [.048, .4271], [.0621, .5534], [.0954, .7564], [.1645, .9662], [.2108, 1]];
@@ -20,18 +21,24 @@ const dimAlpha = (open: boolean, t: number) => {
   return T[T.length - 1][1];
 };
 
-export function contextLayout(source: Rect, h: number, view: {w: number; h: number}, safe: [number, number, number, number], dpr = 3) {
+export function contextLayout(source: Rect, h: number, view: {w: number; h: number}, safe: [number, number, number, number], dpr = 3, idiom: Idiom = 'phone', MENU_W = MENU_METRICS[idiom].W) {
+  const {gap: GAP, align, larger} = IDIOM[idiom];
   const m = Math.max(source.w, source.h), s = Math.min(LIFT_MAX, (view.w - 2 * SIDE) / source.w, (m + LIFT_UP) / m);
   const px = (v: number) => Math.floor(v * dpr + .5) / dpr;
-  const pw = px(source.w * s), ph = px(source.h * s), top = safe[0] + TOP, bottom = view.h - safe[2] - TOP;
+  const uw = source.w * s, uh = source.h * s, top = safe[0] + TOP, bottom = view.h - safe[2] - TOP;
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(v, hi));
-  let x = clamp(px(source.x + source.w / 2 - pw / 2), SIDE, view.w - SIDE - pw), y = clamp(px(source.y + source.h / 2 - ph / 2), top, bottom - ph);
-  const mx = clamp(px(x + pw / 2 - MENU_W / 2), SIDE, view.w - SIDE - MENU_W);
+  const x0 = px(source.x + source.w / 2 - uw / 2), x1 = px(source.x + source.w / 2 + uw / 2);
+  const y0 = px(source.y + source.h / 2 - uh / 2), y1 = px(source.y + source.h / 2 + uh / 2);
+  const pw = x1 - x0, ph = y1 - y0;
+  let x = clamp(x0, SIDE, view.w - SIDE - pw), y = clamp(y0, top, bottom - ph);
+  const c = x + pw / 2, side = !align || Math.abs(c - view.w / 2) <= view.w * 0.05 ? .5 : c < view.w / 2 ? 0 : 1;
+  const mx = clamp(px(side === .5 ? c - MENU_W / 2 : side === 0 ? x : x + pw - MENU_W), SIDE, view.w - SIDE - MENU_W);
   let my: number, up = false;
-  if (y + ph + GAP + h <= bottom) my = y + ph + GAP;
+  if (larger && y - top > bottom - (y + ph) && y - GAP - h >= top) { my = y - GAP - h; up = true; }
+  else if (y + ph + GAP + h <= bottom) my = y + ph + GAP;
   else if (y - GAP - h >= top) { my = y - GAP - h; up = true; }
   else { y = Math.max(top, bottom - h - GAP - ph); my = y + ph + GAP; }
-  return {preview: {x, y, w: pw, h: ph}, scale: pw / source.w, menu: {x: mx, y: my, up}};
+  return {preview: {x, y, w: pw, h: ph}, scale: pw / source.w, scaleY: ph / source.h, menu: {x: mx, y: my, up}};
 }
 
 /** Props of `ContextMenu`. */
@@ -51,15 +58,16 @@ export interface ContextMenuProps {
 }
 
 /** A long press lifts `children` and opens a menu of `menu` rows beside it. */
-export function ContextMenu({menu, children, open, onOpenChange, safeArea = [62, 0, 34, 0], style, className}: ContextMenuProps) {
+export function ContextMenu({menu, children, open, onOpenChange, safeArea: safeAreaGiven, style, className}: ContextMenuProps) {
+  const safeArea = useSafeArea(safeAreaGiven);
   const page = useGlassPage(), wrap = useRef<HTMLDivElement>(null), previewRef = useRef<HTMLDivElement>(null), dimRef = useRef<HTMLDivElement>(null);
-  const dpr = typeof devicePixelRatio === 'number' ? devicePixelRatio : 3;
+  const dpr = useGlassDpr(), idiom = useGlassIdiom(), sizeClass = useGlassSizeClass(), dark = useGlassScheme() === 'dark', DIM = (dark && IDIOM[idiom].dimDark) || IDIOM[idiom].dim;
   const [, poke] = useState(0);
   const lay = useRef<ReturnType<typeof contextLayout> | null>(null), srcBox = useRef<Rect | null>(null);
   const m = useMenuPresenter({children: menu, open, onOpenChange, safeArea, source: () => wrap.current, target: () => wrap.current, copy: () => null, content: false,
-    context: {place: (b, h) => {
+    context: {place: (b, h, w) => {
       const root = page(); if (!root) return {x: b.x, y: b.y, up: false};
-      const L = contextLayout(b, h, {w: root.offsetWidth || 402, h: root.offsetHeight || 874}, safeArea, dpr);
+      const L = contextLayout(b, h, {w: root.offsetWidth || 402, h: root.offsetHeight || 874}, safeArea, dpr, idiom, w);
       lay.current = L; srcBox.current = b;
       return L.menu;
     }}});
@@ -89,7 +97,7 @@ export function ContextMenu({menu, children, open, onOpenChange, safeArea = [62,
       }
       if (b && L && previewRef.current) {
         const k = st.lift.value, s = st.from + (L.scale - st.from) * k, dx = (L.preview.x + L.preview.w / 2 - (b.x + b.w / 2)) * k, dy = (L.preview.y + L.preview.h / 2 - (b.y + b.h / 2)) * k;
-        previewRef.current.style.transform = `translate(${dx}px, ${dy}px) scale(${s})`;
+        previewRef.current.style.transform = `translate(${dx}px, ${dy}px) scale(${s}, ${st.from + (L.scaleY - st.from) * k})`;
       }
       const dimAt = st.dim.at < 0 ? 0 : dimAlpha(st.dim.open, t - st.dim.at);
       if (dimRef.current) dimRef.current.style.background = `rgba(${DIM.rgb}, ${Math.max(0, DIM.alpha * dimAt)})`;
@@ -105,10 +113,26 @@ export function ContextMenu({menu, children, open, onOpenChange, safeArea = [62,
     st.from = st.well.value; Object.assign(st.well, {value: 1, velocity: 0, target: 1}); st.shadow = 0;
     if (P) { P.valid = false; m.presentHeld(P.handoff); } else m.set(true);
   };
-  const wasShown = useRef(false);
+  const wasShown = useRef(false), prevSizeClass = useRef(sizeClass);
   useLayoutEffect(() => {
+    if (prevSizeClass.current !== sizeClass) {
+      prevSizeClass.current = sizeClass;
+      if (wasShown.current || st.lift.value > .001 || st.dim.at >= 0) {
+        wasShown.current = false; st.press = null; st.from = 1;
+        Object.assign(st.well, {value: 1, velocity: 0, target: 1});
+        Object.assign(st.lift, {value: 0, velocity: 0, target: 0});
+        st.shadow = 0; st.dim = {open: false, at: -1}; st.off();
+        if (wrap.current) { wrap.current.style.transform = ''; wrap.current.style.filter = ''; }
+        poke((n) => n + 1);
+      }
+      return;
+    }
     if (m.open && !wasShown.current) { wasShown.current = true; to(st.lift, 1, .3, .8); st.dim = {open: true, at: frameNow() / 1000}; tick(); }
     else if (!m.open && wasShown.current) { wasShown.current = false; st.from = 1; to(st.lift, 0, .3, .8); st.dim = {open: false, at: frameNow() / 1000}; tick(); }
+    else if (m.open && previewRef.current && srcBox.current && lay.current) {
+      const b = srcBox.current, L = lay.current, k = st.lift.value, s = st.from + (L.scale - st.from) * k;
+      previewRef.current.style.transform = `translate(${(L.preview.x + L.preview.w / 2 - (b.x + b.w / 2)) * k}px, ${(L.preview.y + L.preview.h / 2 - (b.y + b.h / 2)) * k}px) scale(${s}, ${st.from + (L.scaleY - st.from) * k})`;
+    }
   });
   useEffect(() => {
     if (!m.open) return;
