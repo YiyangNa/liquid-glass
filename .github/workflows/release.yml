@@ -1,12 +1,14 @@
 # A release: push a version tag (vX.Y.Z, the version in package.json). The package is staged on npm through trusted publishing (OIDC: no token; the
 # provenance comes with it): it is public once its maintainer approves it (on npmjs.com, or `npm stage approve <id>`), with their
-# second factor. A GitHub Release is made for the tag, then the site is built from the same commit and deployed to Cloudflare, without
-# waiting for that approval.
+# second factor. A GitHub Release is made for the tag, without waiting for that approval.
+#
+# The site is not deployed from here: Cloudflare builds it from this repository itself (Workers Builds, the Worker `liquid-glass` connected to
+# this repository: on every push to main it installs the dependencies, runs the build command `npm run build:site`, then the deploy command
+# `npx wrangler deploy`; wrangler.jsonc), so no Cloudflare token is kept here.
 #
 # Set up once:
 # - npmjs.com, the package's Settings, Trusted Publisher: GitHub Actions, this repository, workflow `release.yml` (no environment; staged
 #   publishing is always allowed, "Allow npm publish" can stay off).
-# - This repository's Actions secrets: CLOUDFLARE_API_TOKEN (the "Edit Cloudflare Workers" template) and CLOUDFLARE_ACCOUNT_ID.
 name: Release
 
 on:
@@ -48,20 +50,3 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
-
-  site:
-    name: Deploy the site
-    needs: npm
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm run build:site
-      - run: npx --yes wrangler@4 deploy --message "$GITHUB_REF_NAME"
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
